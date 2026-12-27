@@ -93,10 +93,35 @@ Note: dispersion-acceleration (binary) search and harmonic-relation dedup are no
 implemented yet; undispersed periodic RFI (visible at all DM trials) can be
 suppressed with `--zero-dm` or channel zapping.
 
+### voidcand — candidate diagnostics + plot
+
+Folds the observation at a candidate DM/period in one GPU pass and exports a
+JSON bundle: folded profile, sub-integrations, per-channel (frequency vs phase)
+profiles, and a DM–S/N curve around the candidate DM. A matplotlib script turns
+the JSON into a multi-panel candidate figure.
+
+```bash
+./build/voidcand <file> --dm 26 --period 0.7145197 --bins 64 --subints 16 \
+    --out cand_prefix
+python3 scripts/plot_candidate.py cand_prefix.json cand_prefix.png
+# Options: --dm-range a:b:s, --zap, --no-normalize, --zero-dm, --segment N
+```
+
+The plot follows PRESTO's classic `prepfold` candidate layout: "2 Pulses of
+Best Profile" with average line and 1-sigma error bar, Candidate/Telescope/
+Epoch and folding statistics text, "Search Information" (RA/DEC, DOF_eff,
+reduced chi-square, P(Noise), DM, P_topo, binary placeholders), "Profiles vs
+Time", "Reduced chi2 vs Time" (with Fraction of Observation), "Sub-bands"
+(frequency vs phase), "DM vs Reduced chi2", and (when the Period/P-dot fold
+grid is computed) the right-side PRESTO search panels: Period vs Reduced chi2,
+P-dot vs Reduced chi2, and the Period-P-dot chi2 map with dual Freq/F-dot axes. The JSON also carries
+PRESTO-compatible fold statistics (`data_avg/std`, `profile_avg/std`,
+`redchi`, `subint_redchi`, and per-DM `redchi`).
+
 ## Roadmap
 
 1. Readers (done): `.fil` + PSRFITS search mode; PRESTO-style header dump
 2. GPU preprocessing + dedispersion (done): `voidprep`
 3. GPU FFT periodic search + harmonic summing + peak finder (done): `voidsearch`
-4. Acceleration search, better RFI cleaning, harmonic dedup
-5. Candidate output (PRESTO `.cand`-compatible) + plot export + plotting script
+4. Candidate folding / diagnostics / plotting (done): `voidcand` + `scripts/plot_candidate.py`
+5. Acceleration search, better RFI cleaning, harmonic dedup, PRESTO `.cand` output

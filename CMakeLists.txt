@@ -10,6 +10,8 @@ endif()
 
 option(VL_ENABLE_CUDA "Enable CUDA language support for GPU kernels" ON)
 set(VL_HAVE_CUDA OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
 
 if(VL_ENABLE_CUDA)
   include(CheckLanguage)
@@ -108,6 +110,13 @@ if(VL_HAVE_CUDA)
   add_executable(voidsearch apps/voidsearch.cpp)
   target_link_libraries(voidsearch PRIVATE voidlistener_cuda)
   set_target_properties(voidsearch PROPERTIES
+    BUILD_RPATH "${CFITSIO_LIB_DIR}"
+    INSTALL_RPATH "${CFITSIO_LIB_DIR}"
+  )
+
+  add_executable(voidcand apps/voidcand.cpp)
+  target_link_libraries(voidcand PRIVATE voidlistener_cuda)
+  set_target_properties(voidcand PROPERTIES
     BUILD_RPATH "${CFITSIO_LIB_DIR}"
     INSTALL_RPATH "${CFITSIO_LIB_DIR}"
   )

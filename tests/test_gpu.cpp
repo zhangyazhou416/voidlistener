@@ -219,6 +219,44 @@ int main() {
     CHECK(best_dm == dm_true);
     CHECK(std::fabs(best_freq - f0) <= 1.5 * df);
     CHECK(best_snr > 8.0f);
+
+    // Per-channel folding: after dispersion correction the sinusoid has the
+    // same phase bin in every unzapped channel; zapped channel stays zero.
+    vl::GpuProcessor cp(nchan, freqs, tsamp);
+    cp.set_dm_trials({dm_true});
+    cp.set_channel_fold(dm_true, 1.0 / f0, 32);
+    vl::PreprocessOptions co;
+    co.zap_channels = {0};
+    CHECK(cp.process_segment(sdata.data(), nsamples, 0, co) > 0);
+    const auto cprof = cp.channel_profiles();
+    CHECK(cprof.size() == static_cast<size_t>(nchan) * 32);
+    if (cprof.size() == static_cast<size_t>(nchan) * 32) {
+      // Circular mean phase of the folded sinusoid should agree across channels
+      // once the dispersion delay is removed.
+      double ref_phase = 0.0;
+      bool aligned = true;
+      for (int c = 1; c < nchan; ++c) {
+        double re = 0.0, im = 0.0;
+        for (int b = 0; b < 32; ++b) {
+          const double v = cprof[static_cast<size_t>(c) * 32 + b];
+          const double a = 2.0 * 3.14159265358979323846 * b / 32.0;
+          re += v * std::cos(a);
+          im += v * std::sin(a);
+        }
+        const double phase = std::atan2(im, re);
+        if (c == 1) {
+          ref_phase = phase;
+        } else {
+          double d = std::fabs(phase - ref_phase);
+          if (d > 3.14159265) d = 2.0 * 3.14159265 - d;
+          if (d > 0.3) aligned = false;
+        }
+      }
+      CHECK(aligned);
+      double zsum = 0.0;
+      for (int b = 0; b < 32; ++b) zsum += std::fabs(cprof[b]);
+      CHECK(zsum == 0.0);  // zapped channel
+    }
   }
 
   if (g_failures) {

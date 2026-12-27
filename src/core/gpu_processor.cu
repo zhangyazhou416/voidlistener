@@ -353,6 +353,72 @@ __global__ void reduce_max_row_kernel(const float* __restrict__ snr, int nfreq, 
   }
 }
 
+// Per-channel folding into phase profiles, dispersion-corrected with the
+// per-channel sample shifts (raw sample t maps to dedispersed time t - shift_c).
+__global__ void channel_fold_kernel(const float* __restrict__ ch, int nsamp_stride,
+                                    int out_len, int nchan,
+                                    const float* __restrict__ shifts,
+                                    float* __restrict__ profiles, long long global_offset,
+                                    double tsamp, double period, int nbins) {
+  extern __shared__ float sprof[];
+  const int c = blockIdx.y;
+  for (int b = threadIdx.x; b < nbins; b += blockDim.x) sprof[b] = 0.0f;
+  __syncthreads();
+  if (c >= nchan) return;
+  const float shift = shifts[c];
+  const float* row = ch + static_cast<size_t>(c) * nsamp_stride;
+  const double inv_period = 1.0 / period;
+  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const int stride = gridDim.x * blockDim.x;
+  for (int t = tid; t < out_len; t += stride) {
+    const double tau = (static_cast<double>(global_offset) + static_cast<double>(t) -
+                        static_cast<double>(shift)) *
+                       tsamp;
+    double ph = tau * inv_period;
+    ph -= floor(ph);
+    int bin = static_cast<int>(ph * nbins);
+    if (bin < 0) bin = 0;
+    if (bin >= nbins) bin = nbins - 1;
+    atomicAdd(&sprof[bin], row[t]);
+  }
+  __syncthreads();
+  float* dst = profiles + static_cast<size_t>(c) * nbins;
+  for (int b = threadIdx.x; b < nbins; b += blockDim.x) {
+    const float v = sprof[b];
+    if (v != 0.0f) atomicAdd(&dst[b], v);
+  }
+}
+
+// Fold a dedispersed time series over a grid of (f0, fdot) trials.
+__global__ void fold_grid_kernel(const float* __restrict__ ts, int n_ts, double tsamp,
+                                 const double* __restrict__ f0s,
+                                 const double* __restrict__ fdots, int nbins,
+                                 float* __restrict__ sums) {
+  extern __shared__ float sprof[];
+  const int cfg = blockIdx.y;
+  for (int b = threadIdx.x; b < nbins; b += blockDim.x) sprof[b] = 0.0f;
+  __syncthreads();
+  const double f0 = f0s[cfg];
+  const double fdot = fdots[cfg];
+  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const int stride = gridDim.x * blockDim.x;
+  for (int t = tid; t < n_ts; t += stride) {
+    const double dt = static_cast<double>(t) * tsamp;
+    double ph = f0 * dt + 0.5 * fdot * dt * dt;
+    ph -= floor(ph);
+    int bin = static_cast<int>(ph * nbins);
+    if (bin < 0) bin = 0;
+    if (bin >= nbins) bin = nbins - 1;
+    atomicAdd(&sprof[bin], ts[t]);
+  }
+  __syncthreads();
+  float* dst = sums + static_cast<size_t>(cfg) * nbins;
+  for (int b = threadIdx.x; b < nbins; b += blockDim.x) {
+    const float v = sprof[b];
+    if (v != 0.0f) atomicAdd(&dst[b], v);
+  }
+}
+
 // Suppress a peak neighborhood in the S/N spectrum (in place).
 __global__ void mask_peaks_kernel(float* __restrict__ snr, int nfreq,
                                   const int* __restrict__ peak_idx, int slot, int top_k,
@@ -399,6 +465,17 @@ struct GpuProcessor::Impl {
   DeviceBuffer<float> d_dump_shifts;  // [nchan]
   DeviceBuffer<float> d_dump_out;     // [out_len]
   std::vector<float> dumped_host;
+
+  DeviceBuffer<float> d_grid_ts;
+  DeviceBuffer<double> d_grid_f0;
+  DeviceBuffer<double> d_grid_fdot;
+  DeviceBuffer<float> d_grid_sums;
+
+  bool chan_fold_enabled = false;
+  double chan_fold_period = 0.0;
+  int chan_fold_nbins = 0;
+  DeviceBuffer<float> d_chan_shifts;    // [nchan]
+  DeviceBuffer<float> d_chan_profiles;  // [nchan][nbins]
 
   std::vector<unsigned char> last_mask_host;
 
@@ -577,6 +654,24 @@ void GpuProcessor::set_dump_dm(double dm) {
   im.dumped_host.clear();
 }
 
+void GpuProcessor::set_channel_fold(double dm, double period_seconds, int nbins) {
+  Impl& im = *impl_;
+  if (!(period_seconds > 0.0)) {
+    throw std::runtime_error("GpuProcessor: channel fold period must be > 0");
+  }
+  if (nbins <= 0) throw std::runtime_error("GpuProcessor: nbins must be > 0");
+  im.chan_fold_enabled = true;
+  im.chan_fold_period = period_seconds;
+  im.chan_fold_nbins = nbins;
+  std::vector<float> shifts;
+  im.compute_shifts(dm, shifts);
+  im.d_chan_shifts.ensure(shifts.size());
+  check_cuda(cudaMemcpy(im.d_chan_shifts.ptr, shifts.data(), shifts.size() * sizeof(float),
+                        cudaMemcpyHostToDevice),
+             "upload channel fold shifts");
+  im.d_chan_profiles.zero(static_cast<size_t>(im.nchan) * nbins);
+}
+
 size_t GpuProcessor::lookahead_samples() const { return impl_->lookahead; }
 
 size_t GpuProcessor::process_segment(const float* host_input, size_t nsamples,
@@ -619,7 +714,22 @@ size_t GpuProcessor::process_segment(const float* host_input, size_t nsamples,
     check_cuda(cudaGetLastError(), "fold_kernel");
   }
 
-  // 8) optional dump of dedispersed time series for one DM
+  // 8) optional per-channel folding (frequency vs phase diagnostics)
+  if (im.chan_fold_enabled) {
+    const int threads = 256;
+    int blocks = static_cast<int>((out_len + threads - 1) / threads);
+    blocks = std::min(blocks, 64);
+    if (blocks < 1) blocks = 1;
+    dim3 grid(static_cast<unsigned>(blocks), static_cast<unsigned>(nchan));
+    const size_t shmem = static_cast<size_t>(im.chan_fold_nbins) * sizeof(float);
+    channel_fold_kernel<<<grid, threads, shmem>>>(
+        im.d_ch.ptr, nsamp_in, static_cast<int>(out_len), nchan, im.d_chan_shifts.ptr,
+        im.d_chan_profiles.ptr, static_cast<long long>(global_offset), im.tsamp,
+        im.chan_fold_period, im.chan_fold_nbins);
+    check_cuda(cudaGetLastError(), "channel_fold_kernel");
+  }
+
+  // 9) optional dump of dedispersed time series for one DM
   if (im.dump_enabled) {
     im.d_dump_out.ensure(out_len);
     dim3 block(256);
@@ -805,6 +915,83 @@ std::vector<float> GpuProcessor::profiles() const {
   check_cuda(cudaMemcpy(out.data(), im.d_profiles.ptr, total * sizeof(float),
                         cudaMemcpyDeviceToHost),
              "download profiles");
+  return out;
+}
+
+std::vector<float> GpuProcessor::channel_profiles() const {
+  const Impl& im = *impl_;
+  if (!im.chan_fold_enabled) return {};
+  const size_t total = static_cast<size_t>(im.nchan) * static_cast<size_t>(im.chan_fold_nbins);
+  std::vector<float> out(total, 0.0f);
+  check_cuda(cudaMemcpy(out.data(), im.d_chan_profiles.ptr, total * sizeof(float),
+                        cudaMemcpyDeviceToHost),
+             "download channel profiles");
+  return out;
+}
+
+std::vector<double> GpuProcessor::fold_grid_redchi(const std::vector<double>& periods_s,
+                                                   const std::vector<double>& pdots,
+                                                   int nbins, double data_var) {
+  Impl& im = *impl_;
+  const size_t np = periods_s.size();
+  const size_t npd = pdots.size();
+  std::vector<double> out(npd * np, 0.0);
+  if (np == 0 || npd == 0 || im.dumped_host.empty() || nbins <= 1) return out;
+  const size_t ncfg = np * npd;
+  const size_t n_ts = im.dumped_host.size();
+  std::vector<double> f0s(ncfg), fdots(ncfg);
+  for (size_t j = 0; j < npd; ++j) {
+    for (size_t i = 0; i < np; ++i) {
+      const size_t c = j * np + i;
+      const double P = periods_s[i];
+      const double Pdot = pdots[j];
+      f0s[c] = 1.0 / P;
+      fdots[c] = -Pdot / (P * P);
+    }
+  }
+  im.d_grid_ts.ensure(n_ts);
+  check_cuda(cudaMemcpy(im.d_grid_ts.ptr, im.dumped_host.data(), n_ts * sizeof(float),
+                        cudaMemcpyHostToDevice),
+             "upload dumped ts for grid fold");
+  im.d_grid_f0.ensure(ncfg);
+  im.d_grid_fdot.ensure(ncfg);
+  check_cuda(cudaMemcpy(im.d_grid_f0.ptr, f0s.data(), ncfg * sizeof(double),
+                        cudaMemcpyHostToDevice),
+             "upload grid f0");
+  check_cuda(cudaMemcpy(im.d_grid_fdot.ptr, fdots.data(), ncfg * sizeof(double),
+                        cudaMemcpyHostToDevice),
+             "upload grid fdot");
+  im.d_grid_sums.zero(ncfg * static_cast<size_t>(nbins));
+  {
+    const int threads = 256;
+    int blocks = static_cast<int>((n_ts + threads - 1) / threads);
+    blocks = std::min(std::max(blocks, 1), 32);
+    dim3 grid(static_cast<unsigned>(blocks), static_cast<unsigned>(ncfg));
+    const size_t shmem = static_cast<size_t>(nbins) * sizeof(float);
+    fold_grid_kernel<<<grid, threads, shmem>>>(im.d_grid_ts.ptr, static_cast<int>(n_ts),
+                                              im.tsamp, im.d_grid_f0.ptr, im.d_grid_fdot.ptr,
+                                              nbins, im.d_grid_sums.ptr);
+    check_cuda(cudaGetLastError(), "fold_grid_kernel");
+  }
+  std::vector<float> sums(ncfg * static_cast<size_t>(nbins));
+  check_cuda(cudaMemcpy(sums.data(), im.d_grid_sums.ptr, sums.size() * sizeof(float),
+                        cudaMemcpyDeviceToHost),
+             "download grid sums");
+  const double nsamp_d = static_cast<double>(n_ts);
+  const double prof_var = data_var * nsamp_d / static_cast<double>(nbins);
+  for (size_t c = 0; c < ncfg; ++c) {
+    const float* p = sums.data() + c * static_cast<size_t>(nbins);
+    double avg = 0.0;
+    for (int b = 0; b < nbins; ++b) avg += p[b];
+    avg /= nbins;
+    double chi = 0.0;
+    for (int b = 0; b < nbins; ++b) {
+      const double d = p[b] - avg;
+      chi += d * d;
+    }
+    out[c] = (prof_var > 0.0) ? chi / (prof_var * static_cast<double>(nbins - 1)) : 0.0;
+  }
+  check_cuda(cudaDeviceSynchronize(), "fold_grid_redchi sync");
   return out;
 }
 

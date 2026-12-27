@@ -66,6 +66,11 @@ class GpuProcessor {
   /// Enable dumping the dedispersed time series for a specific DM value.
   void set_dump_dm(double dm);
 
+  /// Enable per-channel folding at @dm and @period_seconds into nbins phase
+  /// profiles (for frequency-vs-phase candidate diagnostics). Resets previous
+  /// accumulators.
+  void set_channel_fold(double dm, double period_seconds, int nbins);
+
   /// Number of extra samples (beyond the valid output count) that each segment
   /// must carry at its end: ceil(max channel shift) + interpolation margin.
   size_t lookahead_samples() const;
@@ -90,6 +95,16 @@ class GpuProcessor {
 
   /// Accumulated folded profiles, layout [ndm][nbins], float32.
   std::vector<float> profiles() const;
+
+  /// Per-channel folded profiles from set_channel_fold, layout [nchan][nbins].
+  std::vector<float> channel_profiles() const;
+
+  /// Fold the dumped dedispersed time series (set_dump_dm) over a grid of
+  /// periods and period derivatives and return the PRESTO-style reduced
+  /// chi-square at each trial. Layout: [n_pdot][n_period] row-major.
+  std::vector<double> fold_grid_redchi(const std::vector<double>& periods_s,
+                                       const std::vector<double>& pdots, int nbins,
+                                       double data_var);
 
   /// Channel mask (1 = active, 0 = zapped) computed from the last processed segment.
   std::vector<unsigned char> last_channel_mask() const;
