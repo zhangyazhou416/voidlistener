@@ -250,12 +250,23 @@ def plot_search_panel(ax, hdr, cand, stats, bary=None):
     chi_line = f"DOF_eff = {float(dof):.2f}  χ²_red = {redchi:.3f}  {p_label}  {sig_str}"
 
     dm = float(cand.get("dm", 0.0))
-    period_ms = float(cand.get("period_s", 0.0)) * 1000.0
+    p_fit = float(cand.get("period_fit_s", cand.get("period_s", 0.0)))
+    p_err = float(cand.get("period_fit_err_s", 0.0))
+    pdot_fit = float(cand.get("pdot_fit", 0.0))
+    pdot_err = float(cand.get("pdot_fit_err", 0.0))
+    period_ms = p_fit * 1000.0
     bary = bary or {}
+
+    def pm_line(val, err, fmt):
+        return f"{val:{fmt}} +/- {err:.2g}" if err > 0 else f"{val:{fmt}}"
+
     if bary.get("enabled"):
-        p_bary_str = f"P_bary (ms) = {float(bary.get('p_bary_s', 0.0)) * 1000.0:.6f}"
+        p_bary_str = "P_bary (ms) = " + pm_line(
+            float(bary.get("p_bary_s", p_fit)) * 1000.0, p_err * 1000.0, ".6f")
+        pp_bary_str = "P'_bary (s/s) = " + pm_line(pdot_fit, pdot_err, ".3e")
     else:
         p_bary_str = "P_bary (ms) = N/A"
+        pp_bary_str = "P'_bary (s/s) = N/A"
 
     ys = [0.90 - 0.08 * i for i in range(11)]
     rows = [
@@ -263,8 +274,8 @@ def plot_search_panel(ax, hdr, cand, stats, bary=None):
         (ys[1], "        Best Fit Parameters", None),
         (ys[2], chi_line, None),
         (ys[3], f"Dispersion Measure (DM; pc/cm³) = {dm:.3f}", None),
-        (ys[4], f"P_topo (ms) = {period_ms:.6f}", p_bary_str),
-        (ys[5], "P'_topo (s/s) = N/A", "P'_bary (s/s) = N/A"),
+        (ys[4], "P_topo (ms) = " + pm_line(period_ms, p_err * 1000.0, ".6f"), p_bary_str),
+        (ys[5], "P'_topo (s/s) = " + pm_line(pdot_fit, pdot_err, ".3e"), pp_bary_str),
         (ys[6], "P''_topo (s/s²) = N/A", "P''_bary (s/s²) = N/A"),
         (ys[7], "        Binary Parameters", None),
         (ys[8], "P_orb (s) = N/A", "e = N/A"),
@@ -317,6 +328,10 @@ def main(argv=None):
 
     bins = int(cand["nbins"])
     nsub = int(cand["nsub"])
+    p_fit = float(cand.get("period_fit_s", cand.get("period_s", 0.0)))
+    p_err = float(cand.get("period_fit_err_s", 0.0))
+    pdot_fit = float(cand.get("pdot_fit", 0.0))
+    pdot_err = float(cand.get("pdot_fit_err", 0.0))
     profile = np.asarray(data["profile"], dtype=float)
     subints = np.asarray(data["subints"], dtype=float)
     freqprof = np.asarray(data["freq_profile"], dtype=float)
@@ -476,6 +491,8 @@ def main(argv=None):
         per_chi = np.asarray(period_scan["redchi"], dtype=float)
         ax_p = fig.add_axes([0.74, 0.395, 0.20, 0.10])
         ax_p.plot(per_off, per_chi, color=C_PD, linewidth=1.0)
+        fit_off_ms = (p_fit - float(cand.get("period_s", p_fit))) * 1000.0
+        ax_p.axvline(fit_off_ms, color="black", linestyle="--", linewidth=0.7)
         ax_p.set_xlim(per_off[0], per_off[-1])
         ax_p.set_ylim(0.0, 1.1 * float(np.max(per_chi)) if per_chi.size else 1.0)
         ax_p.set_xlabel("Period - P (ms)", fontsize=7.5, labelpad=1)
@@ -490,6 +507,7 @@ def main(argv=None):
         pdot_chi = np.asarray(pdot_scan["redchi"], dtype=float)
         ax_pd = fig.add_axes([0.74, 0.56, 0.20, 0.10])
         ax_pd.plot(pdot_val, pdot_chi, color=C_PD, linewidth=1.0)
+        ax_pd.axvline(pdot_fit, color="black", linestyle="--", linewidth=0.7)
         ax_pd.set_xlim(pdot_val[0], pdot_val[-1])
         ax_pd.set_ylim(0.0, 1.1 * float(np.max(pdot_chi)) if pdot_chi.size else 1.0)
         ax_pd.set_xlabel("P-dot (s/s)", fontsize=7.5, labelpad=1)
@@ -512,7 +530,14 @@ def main(argv=None):
                      cmap=_presto_antiraimbow(), origin="lower",
                      extent=[per_off[0], per_off[-1], pdot_val[0], pdot_val[-1]],
                      vmin=vmin, vmax=vmax)
-        ax_pp.plot([0.0], [0.0], marker="+", color="black", markersize=7, mew=1.2)
+        fit_off_ms = (p_fit - float(cand.get("period_s", p_fit))) * 1000.0
+        xerr = p_err * 1000.0
+        yerr = pdot_err
+        ax_pp.errorbar([fit_off_ms], [pdot_fit],
+                       xerr=[xerr] if xerr > 0 else None,
+                       yerr=[yerr] if yerr > 0 else None,
+                       fmt="+", color="black", markersize=7, mew=1.2, capsize=2,
+                       elinewidth=0.9)
         ax_pp.set_xlabel("Period - P (ms)", fontsize=7.0, labelpad=1)
         ax_pp.set_ylabel("P-dot (s/s)", fontsize=7.0, labelpad=1)
         ax_pp.tick_params(labelsize=6.0)

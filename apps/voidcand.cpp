@@ -216,6 +216,25 @@ double sigma_from_logp(double logp) {
   return sigma;
 }
 
+// Parabolic fit of the reduced-chi2 PEAK around grid index i0 (PRESTO's reduced
+// chi-square is a detection statistic: larger = better profile).  Returns the
+// offset of the maximum and the 1-sigma error where chi2 drops by 1, scaled by
+// grid @step.
+void parabolic_fit_peak(const std::vector<double>& chi, int i0, double step,
+                        double& best_offset, double& err) {
+  best_offset = 0.0;
+  err = step;
+  if (i0 <= 0 || i0 + 1 >= static_cast<int>(chi.size())) return;
+  const double c0 = chi[static_cast<size_t>(i0 - 1)];
+  const double c1 = chi[static_cast<size_t>(i0)];
+  const double c2 = chi[static_cast<size_t>(i0 + 1)];
+  const double d2 = c0 - 2.0 * c1 + c2;
+  if (!(d2 < 0.0)) return;
+  const double off_steps = 0.5 * (c0 - c2) / d2;
+  best_offset = off_steps * step;
+  err = std::sqrt(2.0 / (-d2)) * step;
+}
+
 std::string json_escape(const std::string& s) {
   std::string out;
   for (char c : s) {
@@ -393,6 +412,7 @@ int main(int argc, char** argv) {
     vl::ObservatorySite bary_site;
     std::string bary_site_name = "geocenter";
     double delay_start = 0.0, delay_end = 0.0, p_bary = period, epoch_bary = 0.0;
+    double bary_factor = 1.0;
     if (use_bary) {
       bary_ra = have_ra ? ra_cli : h.ra_deg;
       bary_dec = have_dec ? dec_cli : h.dec_deg;
@@ -449,23 +469,90 @@ int main(int argc, char** argv) {
     const size_t nsamp = ts.size();
     const int nsub = static_cast<int>(std::min<size_t>(static_cast<size_t>(subints),
                                                        std::max<size_t>(1, nsamp / 10)));
+
+    // Quick data statistics (needed for the chi2 curves and P/Pdot fit).
+    double dsum_pre = 0.0, dsumsq_pre = 0.0;
+    for (size_t i = 0; i < nsamp; ++i) {
+      const double v = ts[i];
+      dsum_pre += v;
+      dsumsq_pre += v * v;
+    }
+    const double data_var_pre =
+        nsamp > 1 ? std::max(0.0, (dsumsq_pre - dsum_pre * dsum_pre / static_cast<double>(nsamp)) /
+                                      static_cast<double>(nsamp - 1))
+                  : 0.0;
+
+    // Local Period / P-dot fold grid around the candidate (for the PRESTO
+    // right-hand panels and best-fit P/Pdot + chi2 errors).
+    const int nper = 21;
+    const int npdot = 11;
+    std::vector<double> period_ms_grid;  // offsets from candidate period [ms]
+    std::vector<double> pdot_grid;
+    std::vector<double> period_chi, pdot_chi, ppdot_chi;
+    double p_fit = period;
+    double p_fit_err = 0.0;
+    double pdot_fit = 0.0;
+    double pdot_fit_err = 0.0;
+    if (pd_search && nsamp > 1) {
+      const double T = static_cast<double>(nsamp) * h.tsamp;
+      const double P = period;
+      const double dp_half = 5.0 * (P * P) / (T * bins);
+      const double pdot_half = 10.0 * (P * P) / (T * T * bins);
+      std::vector<double> periods(static_cast<size_t>(nper));
+      pdot_grid.resize(static_cast<size_t>(npdot));
+      period_ms_grid.resize(static_cast<size_t>(nper));
+      for (int i = 0; i < nper; ++i) {
+        const double off = -dp_half + (2.0 * dp_half) * i / (nper - 1);
+        periods[static_cast<size_t>(i)] = P + off;
+        period_ms_grid[static_cast<size_t>(i)] = off * 1000.0;
+      }
+      for (int j = 0; j < npdot; ++j) {
+        pdot_grid[static_cast<size_t>(j)] = -pdot_half + (2.0 * pdot_half) * j / (npdot - 1);
+      }
+      ppdot_chi = proc.fold_grid_redchi(periods, pdot_grid, bins, data_var_pre);
+      const int ip0 = nper / 2;
+      const int ipd0 = npdot / 2;
+      period_chi.resize(static_cast<size_t>(nper));
+      for (int i = 0; i < nper; ++i) {
+        period_chi[static_cast<size_t>(i)] = ppdot_chi[static_cast<size_t>(ipd0 * nper + i)];
+      }
+      pdot_chi.resize(static_cast<size_t>(npdot));
+      for (int j = 0; j < npdot; ++j) {
+        pdot_chi[static_cast<size_t>(j)] = ppdot_chi[static_cast<size_t>(j * nper + ip0)];
+      }
+
+      // Best-fit period and Pdot = peak of reduced chi2 (detection statistic).
+      const double dof = static_cast<double>(std::max(1, bins - 1));
+      int ipmin = 0, jdmin = 0;
+      for (int i = 1; i < nper; ++i) {
+        if (period_chi[static_cast<size_t>(i)] > period_chi[static_cast<size_t>(ipmin)]) ipmin = i;
+      }
+      for (int j = 1; j < npdot; ++j) {
+        if (pdot_chi[static_cast<size_t>(j)] > pdot_chi[static_cast<size_t>(jdmin)]) jdmin = j;
+      }
+      std::vector<double> pchi2(static_cast<size_t>(nper)), pdchi2(static_cast<size_t>(npdot));
+      for (int i = 0; i < nper; ++i) pchi2[static_cast<size_t>(i)] = period_chi[static_cast<size_t>(i)] * dof;
+      for (int j = 0; j < npdot; ++j) pdchi2[static_cast<size_t>(j)] = pdot_chi[static_cast<size_t>(j)] * dof;
+      const double dp_step_ms = (nper > 1) ? (period_ms_grid.back() - period_ms_grid.front()) / (nper - 1) : 0.0;
+      const double dpdot_step = (npdot > 1) ? (pdot_grid.back() - pdot_grid.front()) / (npdot - 1) : 0.0;
+      double p_off = 0.0, p_err = 0.0, pd_off = 0.0, pd_err = 0.0;
+      parabolic_fit_peak(pchi2, ipmin, dp_step_ms, p_off, p_err);
+      parabolic_fit_peak(pdchi2, jdmin, dpdot_step, pd_off, pd_err);
+      p_fit = P + (period_ms_grid[static_cast<size_t>(ipmin)] + p_off) / 1000.0;
+      p_fit_err = p_err / 1000.0;
+      pdot_fit = pdot_grid[static_cast<size_t>(jdmin)] + pd_off;
+      pdot_fit_err = pd_err;
+    }
     if (bary_active) {
       const double dur_s = static_cast<double>(nsamp) * h.tsamp;
       delay_start = vl::barycentric_delay_seconds(h.tstart_mjd, bary_ra, bary_dec, bary_site);
       delay_end = vl::barycentric_delay_seconds(h.tstart_mjd + dur_s / 86400.0, bary_ra,
                                                 bary_dec, bary_site);
       const double factor = 1.0 + (delay_end - delay_start) / std::max(dur_s, 1e-9);
-      p_bary = period * factor;
+      bary_factor = factor;
+      p_bary = p_fit * factor;
       epoch_bary = h.tstart_mjd + delay_start / 86400.0;
     }
-    std::vector<double> profile(static_cast<size_t>(bins), 0.0);
-    std::vector<double> sub_data(static_cast<size_t>(nsub) * bins, 0.0);
-    std::vector<size_t> sub_counts(static_cast<size_t>(nsub), 0);
-    std::vector<double> sub_dsum(static_cast<size_t>(nsub), 0.0);
-    std::vector<double> sub_dsumsq(static_cast<size_t>(nsub), 0.0);
-    double dsum = 0.0, dsumsq = 0.0;
-    const double fold_period = bary_active ? p_bary : period;
-    const double inv_period = 1.0 / fold_period;
     std::vector<double> delay_grid;
     size_t delay_step = 1;
     if (bary_active) {
@@ -478,31 +565,72 @@ int main(int argc, char** argv) {
                                                       bary_dec, bary_site);
       }
     }
-    for (size_t i = 0; i < nsamp; ++i) {
-      double t_topo = static_cast<double>(i) * h.tsamp;
-      if (bary_active) {
-        const size_t g = i / delay_step;
-        const double frac = static_cast<double>(i - g * delay_step) /
-                            static_cast<double>(delay_step);
-        const size_t g1 = std::min(g + 1, delay_grid.size() - 1);
-        t_topo += delay_grid[g] * (1.0 - frac) + delay_grid[g1] * frac;
+    struct FoldOutput {
+      std::vector<double> profile, sub_data, sub_dsum, sub_dsumsq;
+      std::vector<size_t> sub_counts;
+      double dsum = 0.0, dsumsq = 0.0;
+    };
+    auto do_fold = [&](double fp_period, double fp_pdot) {
+      FoldOutput out;
+      out.profile.assign(static_cast<size_t>(bins), 0.0);
+      out.sub_data.assign(static_cast<size_t>(nsub) * bins, 0.0);
+      out.sub_counts.assign(static_cast<size_t>(nsub), 0);
+      out.sub_dsum.assign(static_cast<size_t>(nsub), 0.0);
+      out.sub_dsumsq.assign(static_cast<size_t>(nsub), 0.0);
+      const double f0 = 1.0 / fp_period;
+      const double fdot = -fp_pdot / (fp_period * fp_period);
+      for (size_t i = 0; i < nsamp; ++i) {
+        double t = static_cast<double>(i) * h.tsamp;
+        if (bary_active) {
+          const size_t g = i / delay_step;
+          const double frac = static_cast<double>(i - g * delay_step) /
+                              static_cast<double>(delay_step);
+          const size_t g1 = std::min(g + 1, delay_grid.size() - 1);
+          t += delay_grid[g] * (1.0 - frac) + delay_grid[g1] * frac;
+        }
+        const double cycles = f0 * t + 0.5 * fdot * t * t;
+        double ph = cycles - std::floor(cycles);
+        int bin = static_cast<int>(ph * bins);
+        if (bin < 0) bin = 0;
+        if (bin >= bins) bin = bins - 1;
+        const int si = static_cast<int>((static_cast<double>(i) * nsub) /
+                                        static_cast<double>(nsamp));
+        const int s = std::min(nsub - 1, std::max(0, si));
+        const double v = ts[i];
+        out.profile[static_cast<size_t>(bin)] += v;
+        out.sub_data[static_cast<size_t>(s) * bins + static_cast<size_t>(bin)] += v;
+        out.sub_counts[static_cast<size_t>(s)] += 1;
+        out.sub_dsum[static_cast<size_t>(s)] += v;
+        out.sub_dsumsq[static_cast<size_t>(s)] += v * v;
+        out.dsum += v;
+        out.dsumsq += v * v;
       }
-      double ph = std::fmod(t_topo, fold_period) * inv_period;
-      if (ph < 0.0) ph += 1.0;
-      int bin = static_cast<int>(ph * bins);
-      if (bin < 0) bin = 0;
-      if (bin >= bins) bin = bins - 1;
-      const int si = static_cast<int>((static_cast<double>(i) * nsub) / static_cast<double>(nsamp));
-      const int s = std::min(nsub - 1, std::max(0, si));
-      const double v = ts[i];
-      profile[static_cast<size_t>(bin)] += v;
-      sub_data[static_cast<size_t>(s) * bins + static_cast<size_t>(bin)] += v;
-      sub_counts[static_cast<size_t>(s)] += 1;
-      sub_dsum[static_cast<size_t>(s)] += v;
-      sub_dsumsq[static_cast<size_t>(s)] += v * v;
-      dsum += v;
-      dsumsq += v * v;
+      return out;
+    };
+    const double fold_period_fit = bary_active ? p_bary : p_fit;
+    FoldOutput fo = do_fold(fold_period_fit, pdot_fit);
+    ProfileStats pst = profile_stats(fo.profile.data(), bins);
+    bool fit_rejected = false;
+    if (pd_search && (p_fit != period || pdot_fit != 0.0)) {
+      FoldOutput fo_in = do_fold(bary_active ? period * bary_factor : period, 0.0);
+      const ProfileStats pst_in = profile_stats(fo_in.profile.data(), bins);
+      if (pst_in.snr > 1.02f * pst.snr) {
+        fo = std::move(fo_in);
+        pst = pst_in;
+        p_fit = period;
+        pdot_fit = 0.0;
+        p_fit_err = 0.0;
+        pdot_fit_err = 0.0;
+        p_bary = period * bary_factor;
+        fit_rejected = true;
+      }
     }
+    std::vector<double> profile = std::move(fo.profile);
+    std::vector<double> sub_data = std::move(fo.sub_data);
+    std::vector<size_t> sub_counts = std::move(fo.sub_counts);
+    std::vector<double> sub_dsum = std::move(fo.sub_dsum);
+    std::vector<double> sub_dsumsq = std::move(fo.sub_dsumsq);
+    const double dsum = fo.dsum, dsumsq = fo.dsumsq;
     const double data_avg = nsamp ? dsum / static_cast<double>(nsamp) : 0.0;
     const double data_var =
         nsamp > 1 ? std::max(0.0, (dsumsq - dsum * dsum / static_cast<double>(nsamp)) /
@@ -546,45 +674,7 @@ int main(int argc, char** argv) {
       dm_curve_snr[d] = profile_stats(p.data(), bins).snr;
       dm_curve_redchi[d] = presto_redchi(p.data(), bins, data_var, nsamp);
     }
-    const ProfileStats pst = profile_stats(profile.data(), bins);
     const auto chan_prof = proc.channel_profiles();
-
-    // Local Period / P-dot fold grid around the candidate (for the PRESTO
-    // right-hand panels: Period vs chi2, P-dot vs chi2, Period-P-dot image).
-    const int nper = 21;
-    const int npdot = 11;
-    std::vector<double> period_ms_grid;  // offsets from candidate period [ms]
-    std::vector<double> pdot_grid;
-    std::vector<double> period_chi, pdot_chi, ppdot_chi;
-    if (pd_search && nsamp > 1) {
-      const double T = static_cast<double>(nsamp) * h.tsamp;
-      const double P = period;
-      const double dp_half = 5.0 * (P * P) / (T * bins);       // +-5 phase bins drift
-      const double pdot_half = 10.0 * (P * P) / (T * T * bins); // +-5 quadratic bins
-      std::vector<double> periods(static_cast<size_t>(nper));
-      pdot_grid.resize(static_cast<size_t>(npdot));
-      period_ms_grid.resize(static_cast<size_t>(nper));
-      for (int i = 0; i < nper; ++i) {
-        const double off = -dp_half + (2.0 * dp_half) * i / (nper - 1);
-        periods[static_cast<size_t>(i)] = P + off;
-        period_ms_grid[static_cast<size_t>(i)] = off * 1000.0;
-      }
-      for (int j = 0; j < npdot; ++j) {
-        pdot_grid[static_cast<size_t>(j)] =
-            -pdot_half + (2.0 * pdot_half) * j / (npdot - 1);
-      }
-      ppdot_chi = proc.fold_grid_redchi(periods, pdot_grid, bins, data_var);
-      const int ip0 = nper / 2;
-      const int ipd0 = npdot / 2;
-      period_chi.resize(static_cast<size_t>(nper));
-      for (int i = 0; i < nper; ++i) {
-        period_chi[static_cast<size_t>(i)] = ppdot_chi[static_cast<size_t>(ipd0 * nper + i)];
-      }
-      pdot_chi.resize(static_cast<size_t>(npdot));
-      for (int j = 0; j < npdot; ++j) {
-        pdot_chi[static_cast<size_t>(j)] = ppdot_chi[static_cast<size_t>(j * nper + ip0)];
-      }
-    }
 
     const double elapsed = std::chrono::duration<double>(t_end - t_begin).count();
     std::cout << "Processed   : " << nsamp << " samples (" << std::setprecision(6)
@@ -594,6 +684,16 @@ int main(int argc, char** argv) {
       std::cout << "Barycentric : RA = " << std::setprecision(5) << bary_ra
                 << " deg, Dec = " << bary_dec << " deg, site = " << bary_site_name
                 << ", P_bary = " << std::setprecision(9) << p_bary * 1000.0 << " ms\n";
+    }
+    if (fit_rejected) {
+      std::cout << "Best fit    : candidate fit rejected (lower folded S/N than input period)"
+                << "; using input period\n";
+    } else if (pd_search) {
+      std::cout << "Best fit    : P = " << std::setprecision(9) << p_fit * 1000.0 << " +/- "
+                << std::setprecision(3) << p_fit_err * 1000.0 << " ms, Pdot = "
+                << std::scientific << std::setprecision(3) << pdot_fit << " +/- "
+                << pdot_fit_err << " s/s\n"
+                << std::defaultfloat;
     }
     std::cout << "Folded S/N  : " << std::setprecision(4) << pst.snr << " (peak bin "
               << pst.peak_bin << ", width " << pst.width_bins << " bins)\n";
@@ -636,6 +736,10 @@ int main(int argc, char** argv) {
     jf << "  \"candidate\": {\n";
     jf << "    \"dm\": " << cand_dm << ",\n";
     jf << "    \"period_s\": " << period << ",\n";
+    jf << "    \"period_fit_s\": " << p_fit << ",\n";
+    jf << "    \"period_fit_err_s\": " << p_fit_err << ",\n";
+    jf << "    \"pdot_fit\": " << pdot_fit << ",\n";
+    jf << "    \"pdot_fit_err\": " << pdot_fit_err << ",\n";
     jf << "    \"freq_hz\": " << 1.0 / period << ",\n";
     jf << "    \"snr\": " << pst.snr << ",\n";
     jf << "    \"peak_bin\": " << pst.peak_bin << ",\n";
@@ -810,16 +914,22 @@ int main(int argc, char** argv) {
          << sigma << " sigma)\n";
       bp << std::defaultfloat << std::setprecision(15);
       bp << "# Best DM          =  " << std::setprecision(3) << cand_dm << "\n";
-      bp << "# P_topo (ms)      =  " << period * 1000.0 << " +/- 0\n";
-      bp << "# P'_topo (s/s)    =  N/A\n";
+      bp << "# P_topo (ms)      =  " << std::setprecision(15) << p_fit * 1000.0
+         << " +/- " << std::setprecision(3) << p_fit_err * 1000.0 << "\n";
+      bp << "# P'_topo (s/s)    =  " << std::scientific << std::setprecision(6) << pdot_fit
+         << " +/- " << std::setprecision(3) << pdot_fit_err << "\n"
+         << std::defaultfloat << std::setprecision(15);
       bp << "# P''_topo (s/s^2) =  N/A\n";
       if (bary_active) {
         bp << "# P_bary (ms)      =  " << std::setprecision(15) << p_bary * 1000.0
-           << " +/- 0\n";
+           << " +/- " << std::setprecision(3) << p_fit_err * 1000.0 << "\n";
+        bp << "# P'_bary (s/s)    =  " << std::scientific << std::setprecision(6) << pdot_fit
+           << " +/- " << std::setprecision(3) << pdot_fit_err << "\n"
+           << std::defaultfloat << std::setprecision(15);
       } else {
         bp << "# P_bary (ms)      =  N/A\n";
+        bp << "# P'_bary (s/s)    =  N/A\n";
       }
-      bp << "# P'_bary (s/s)    =  N/A\n";
       bp << "# P''_bary (s/s^2) =  N/A\n";
       bp << "# P_orb (s)        =  N/A\n";
       bp << "# asin(i)/c (s)    =  N/A\n";

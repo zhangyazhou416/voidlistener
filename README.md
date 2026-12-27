@@ -132,6 +132,14 @@ python3 scripts/plot_candidate.py cand_prefix.json cand_prefix.png
 `voidcand` also writes a PRESTO `prepfold`-compatible `.bestprof` file
 (`<prefix>.bestprof`, same comment header fields and profile table).
 
+Candidate optimization (`--no-pd-search` disables): the local Period/P-dot fold
+grid is also used to fit a best-fit `P_topo` and `P'_topo` with 1-sigma errors
+from the reduced-chi2 peak curvature.  The candidate profile is re-folded with
+the fitted parameters; if that lowers the robust folded S/N by more than 2%
+relative to the input period, the fit is rejected and the input period is kept.
+Fitted values/errors are written to JSON, `.bestprof` and the candidate plot
+(dashed markers on the Period/Pdot panels and error-bar cross on the P-Pdot map).
+
 Barycentric folding (`--bary`): uses a low-precision Roemer delay model
 (Earth elliptical orbit + observatory diurnal term, built-in site table or
 `--site-lat/--site-lon/--site-height`, source coordinates from header or
