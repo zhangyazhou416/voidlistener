@@ -613,6 +613,7 @@ struct GpuProcessor::Impl {
   DeviceBuffer<double> d_bsumsq;        // RFI block sum-of-squares
   DeviceBuffer<unsigned char> d_block_mask;
   std::vector<unsigned char> last_block_mask_host;
+  std::vector<double> last_block_rms_host;
   DeviceBuffer<float> d_shifts;    // [ndm][nchan]
   DeviceBuffer<float> d_dedisp;    // [ndm][out_len]
 
@@ -718,6 +719,7 @@ struct GpuProcessor::Impl {
     // 2-4) channel statistics / masks / normalization
     if (opts.rfi_clean) {
       last_block_mask_host.clear();
+      last_block_rms_host.clear();
       // ~0.5 s time blocks, between 4 and 128 blocks per segment.
       const double seg_dur = static_cast<double>(nsamp_in) * tsamp;
       int nblocks = static_cast<int>(std::llround(seg_dur / 0.5));
@@ -773,11 +775,14 @@ struct GpuProcessor::Impl {
 
       std::vector<double> med_r(static_cast<size_t>(nchan), 0.0);
       std::vector<double> mad_r(static_cast<size_t>(nchan), 0.0);
+      last_block_rms_host.assign(static_cast<size_t>(nchan) * nblocks, 0.0);
       for (int c = 0; c < nchan; ++c) {
         std::vector<double> rbs(static_cast<size_t>(nblocks));
         for (int b = 0; b < nblocks; ++b) {
           bool ok = true;
           rbs[static_cast<size_t>(b)] = block_rms(c, b, ok);
+          last_block_rms_host[static_cast<size_t>(c) * nblocks + b] =
+              rbs[static_cast<size_t>(b)];
         }
         med_r[static_cast<size_t>(c)] = median(rbs);
         std::vector<double> dev(static_cast<size_t>(nblocks));
@@ -869,6 +874,7 @@ struct GpuProcessor::Impl {
       }
     } else {
       last_block_mask_host.clear();
+      last_block_rms_host.clear();
       // 2) channel statistics
       channel_stats_kernel<<<nchan, 256>>>(d_ch.ptr, nsamp_in, d_mean.ptr, d_rms.ptr);
       check_cuda(cudaGetLastError(), "channel_stats_kernel");
@@ -1475,6 +1481,10 @@ std::vector<unsigned char> GpuProcessor::last_channel_mask() const {
 
 std::vector<unsigned char> GpuProcessor::last_block_mask() const {
   return impl_->last_block_mask_host;
+}
+
+std::vector<double> GpuProcessor::last_block_rms() const {
+  return impl_->last_block_rms_host;
 }
 
 const std::vector<float>& GpuProcessor::dumped_timeseries() const {

@@ -144,6 +144,10 @@ class GpuProcessor {
   /// layout [nchan][nblocks] (empty if rfi_clean was not enabled).
   std::vector<unsigned char> last_block_mask() const;
 
+  /// Per-channel time-block RMS from the last processed segment,
+  /// layout [nchan][nblocks] (empty if rfi_clean was not enabled).
+  std::vector<double> last_block_rms() const;
+
   /// Host copy of the dedispersed time series for the dump DM (all segments).
   const std::vector<float>& dumped_timeseries() const;
 

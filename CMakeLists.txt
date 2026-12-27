@@ -128,6 +128,13 @@ if(VL_HAVE_CUDA)
     BUILD_RPATH "${CFITSIO_LIB_DIR}"
     INSTALL_RPATH "${CFITSIO_LIB_DIR}"
   )
+
+  add_executable(voidrfi apps/voidrfi.cpp)
+  target_link_libraries(voidrfi PRIVATE voidlistener_cuda)
+  set_target_properties(voidrfi PROPERTIES
+    BUILD_RPATH "${CFITSIO_LIB_DIR}"
+    INSTALL_RPATH "${CFITSIO_LIB_DIR}"
+  )
 endif()
 
 # ---- tests ----
