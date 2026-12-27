@@ -143,6 +143,20 @@ P-dot vs Reduced chi2, and the Period-P-dot chi2 map with dual Freq/F-dot axes. 
 PRESTO-compatible fold statistics (`data_avg/std`, `profile_avg/std`,
 `redchi`, `subint_redchi`, and per-DM `redchi`).
 
+### voidsp — GPU single-pulse search
+
+Per-segment, per-DM dedispersion followed by multi-width boxcar matched filters
+(widths 1, 2, 4, ... <= `--max-width`), peak extraction above `--min-snr`, and
+DM/time clustering of events.
+
+```bash
+./build/voidsp <file> --dm-range 0:200:0.5 --min-snr 6 --max-width 32 \
+    --top-events 5 --time-tol 0.02 --out events.csv --top 20
+# Preprocessing options: --zap, --no-normalize, --zero-dm, --rfi-clean, --rfi-sigma
+```
+
+CSV columns: `time_s, dm, snr, width_samples, ndm`.
+
 ## Roadmap
 
 1. Readers (done): `.fil` + PSRFITS search mode; PRESTO-style header dump
@@ -153,4 +167,5 @@ PRESTO-compatible fold statistics (`data_avg/std`, `profile_avg/std`,
 5. Acceleration search (done), auto RFI mask + zaplist (done),
    harmonic dedup + PRESTO `.cand`/`.bestprof` output (done);
    cross-DM candidate clustering + psrcat known-pulsar matching (done);
-   remaining: single-pulse search, barycentric correction
+   single-pulse search (done): `voidsp`;
+   remaining: barycentric correction, single-pulse plotting (SPD)

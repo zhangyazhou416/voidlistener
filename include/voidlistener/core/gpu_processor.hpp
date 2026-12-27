@@ -44,6 +44,21 @@ struct PeriodicCandidate {
   int segment = 0;
 };
 
+struct SinglePulseOptions {
+  double min_snr = 6.0;
+  int max_width = 32;      // samples; boxcar widths 1,2,4,... <= max_width
+  int top_events = 5;      // events kept per DM trial per segment
+  double time_tol_s = 0.02;  // event masking / clustering tolerance
+};
+
+struct SinglePulseEvent {
+  double dm = 0.0;
+  double time_s = 0.0;
+  float snr = 0.0f;
+  int width = 1;  // boxcar width in samples
+  int segment = 0;
+};
+
 /// GPU workspace that preprocesses and dedisperses time segments.
 ///
 /// Input segments are host buffers in the same layout produced by
@@ -61,6 +76,16 @@ class GpuProcessor {
 
   GpuProcessor(const GpuProcessor&) = delete;
   GpuProcessor& operator=(const GpuProcessor&) = delete;
+
+  /// Single-pulse search of one segment: preprocess, dedisperse each DM trial,
+  /// apply boxcar matched filters of width 1,2,4,... <= sp.max_width, and keep
+  /// the strongest peaks above sp.min_snr per DM trial.
+  std::vector<SinglePulseEvent> single_pulse_segment(const float* host_input,
+                                                     size_t nsamples,
+                                                     uint64_t global_offset,
+                                                     const PreprocessOptions& opts,
+                                                     const SinglePulseOptions& sp,
+                                                     int segment_index);
 
   /// Set the DM trial list (recomputes per-channel sample shifts and lookahead).
   void set_dm_trials(const std::vector<double>& dms);

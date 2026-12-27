@@ -120,6 +120,13 @@ if(VL_HAVE_CUDA)
     BUILD_RPATH "${CFITSIO_LIB_DIR}"
     INSTALL_RPATH "${CFITSIO_LIB_DIR}"
   )
+
+  add_executable(voidsp apps/voidsp.cpp)
+  target_link_libraries(voidsp PRIVATE voidlistener_cuda)
+  set_target_properties(voidsp PROPERTIES
+    BUILD_RPATH "${CFITSIO_LIB_DIR}"
+    INSTALL_RPATH "${CFITSIO_LIB_DIR}"
+  )
 endif()
 
 # ---- tests ----

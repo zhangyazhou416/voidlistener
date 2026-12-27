@@ -359,6 +359,58 @@ int main() {
     CHECK(best_snr > 8.0f);
   }
 
+  // Single-pulse search: a dispersed delta pulse at DM=10, t0=5 s should be
+  // detected at the right time and DM with a narrow boxcar width.
+  {
+    const double t0_sp = 5.0;
+    const double amp_sp = 5.0;
+    std::mt19937_64 rng5(2024);
+    std::normal_distribution<float> noise5(0.0f, 1.0f);
+    std::vector<float> spdata(nsamples * static_cast<size_t>(nchan));
+    for (auto& v : spdata) v = noise5(rng5);
+    for (int c = 0; c < nchan; ++c) {
+      const double delay =
+          vl::dispersion_delay_seconds(dm_true, freqs[static_cast<size_t>(c)], fref);
+      const double pos = (t0_sp + delay) / tsamp;
+      const size_t idx = static_cast<size_t>(std::floor(pos));
+      const double frac = pos - idx;
+      if (idx < nsamples) spdata[idx * nchan + c] += static_cast<float>(amp_sp * (1.0 - frac));
+      if (idx + 1 < nsamples) {
+        spdata[(idx + 1) * nchan + c] += static_cast<float>(amp_sp * frac);
+      }
+    }
+    vl::GpuProcessor spp(nchan, freqs, tsamp);
+    spp.set_dm_trials(dms);
+    vl::SinglePulseOptions spo;
+    spo.min_snr = 5.0;
+    spo.max_width = 8;
+    spo.top_events = 2;
+    spo.time_tol_s = 0.02;
+    vl::PreprocessOptions spo_opts;
+    spo_opts.zap_channels = {0};
+    const auto sevents =
+        spp.single_pulse_segment(spdata.data(), nsamples, 0, spo_opts, spo, 0);
+    std::cout << "Single-pulse events: " << sevents.size() << "\n";
+    float best_snr = -1.0f;
+    double best_dm = -1.0, best_time = 0.0;
+    int best_width = 0;
+    for (const auto& e : sevents) {
+      if (e.snr > best_snr) {
+        best_snr = e.snr;
+        best_dm = e.dm;
+        best_time = e.time_s;
+        best_width = e.width;
+      }
+    }
+    std::cout << "Best single pulse: dm=" << best_dm << " t=" << best_time << " (true "
+              << t0_sp << ") snr=" << best_snr << " width=" << best_width << "\n";
+    CHECK(!sevents.empty());
+    CHECK(best_dm == dm_true);
+    CHECK(std::fabs(best_time - t0_sp) <= 5.0 * tsamp);
+    CHECK(best_snr > 8.0f);
+    CHECK(best_width >= 1 && best_width <= 4);
+  }
+
   if (g_failures) {
     std::cerr << g_failures << " check(s) failed\n";
     return 1;

@@ -354,6 +354,56 @@ __global__ void normalize_spectrum_kernel(const float* __restrict__ power,
   pn[idx] = (smooth > 0.0f) ? (power[idx] / smooth) : 0.0f;
 }
 
+// Boxcar matched filter over multiple widths (1,2,4,... <= max_width); keeps
+// the maximum signal-to-noise and its width for every time sample.
+__global__ void boxcar_max_kernel(const float* __restrict__ ts, int len, int nrows,
+                                  float sigma, int max_width, float* __restrict__ snr_out,
+                                  unsigned short* __restrict__ width_out) {
+  const int row = blockIdx.y;
+  const int t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (row >= nrows || t >= len) return;
+  const float* r = ts + static_cast<size_t>(row) * len;
+  float best = -1e30f;
+  int bestw = 1;
+  const float inv_sigma = 1.0f / sigma;
+  for (int w = 1; w <= max_width; w <<= 1) {
+    const int half = w / 2;
+    int start = t - half;
+    if (start < 0) start = 0;
+    int end = start + w;
+    if (end > len) {
+      end = len;
+      start = max(0, end - w);
+    }
+    float sum = 0.0f;
+    for (int i = start; i < end; ++i) sum += r[i];
+    const int ww = end - start;
+    const float snr = sum * inv_sigma / sqrtf(static_cast<float>(ww));
+    if (snr > best) {
+      best = snr;
+      bestw = w;
+    }
+  }
+  const size_t idx = static_cast<size_t>(row) * len + t;
+  snr_out[idx] = best;
+  width_out[idx] = static_cast<unsigned short>(bestw);
+}
+
+__global__ void gather_widths_kernel(const unsigned short* __restrict__ width, int len,
+                                     const int* __restrict__ idx, int top_k, int batch,
+                                     unsigned short* __restrict__ out) {
+  const int r = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= batch) return;
+  for (int it = 0; it < top_k; ++it) {
+    const int t = idx[static_cast<size_t>(r) * top_k + it];
+    if (t < 0 || t >= len) {
+      out[static_cast<size_t>(r) * top_k + it] = 0;
+      continue;
+    }
+    out[static_cast<size_t>(r) * top_k + it] = width[static_cast<size_t>(r) * len + t];
+  }
+}
+
 // Suppress known birdie / RFI frequencies (Hz) in the normalized power spectra,
 // setting bins within +-half_width of each listed frequency to the noise mean.
 __global__ void zap_freqs_kernel(float* __restrict__ pn, int nfreq, int batch, double df,
@@ -591,6 +641,9 @@ struct GpuProcessor::Impl {
   std::vector<unsigned char> last_mask_host;
 
   // periodic search workspace
+  DeviceBuffer<float> d_sp_snr;           // single-pulse boxcar S/N [batch][len]
+  DeviceBuffer<unsigned short> d_sp_width; // boxcar width at each sample
+  DeviceBuffer<unsigned short> d_peak_width; // width at peak slots [batch][top_k]
   DeviceBuffer<float> d_sdedisp;     // [batch][fft_size]
   DeviceBuffer<float> d_resampled;   // [batch][fft_size] (acceleration search)
   DeviceBuffer<cufftComplex> d_fc;   // [batch][nfreq]
@@ -864,6 +917,116 @@ GpuProcessor::GpuProcessor(int nchan, const std::vector<double>& chan_freqs_mhz,
     : impl_(std::make_unique<Impl>(nchan, chan_freqs_mhz, tsamp_seconds)) {}
 
 GpuProcessor::~GpuProcessor() = default;
+
+std::vector<SinglePulseEvent> GpuProcessor::single_pulse_segment(
+    const float* host_input, size_t nsamples, uint64_t global_offset,
+    const PreprocessOptions& opts, const SinglePulseOptions& sp, int segment_index) {
+  Impl& im = *impl_;
+  std::vector<SinglePulseEvent> out;
+  if (!host_input || nsamples <= im.lookahead || im.dms.empty()) return out;
+  if (sp.top_events < 1) throw std::runtime_error("single_pulse_segment: top_events < 1");
+  const int max_width = std::max(1, sp.max_width);
+  const size_t produced = im.preprocess_segment(host_input, nsamples, opts);
+  if (produced == 0) return out;
+  const size_t ndm = im.dms.size();
+  const int nchan = im.nchan;
+
+  float sigma = 1.0f;
+  {
+    std::vector<float> rms(static_cast<size_t>(nchan));
+    check_cuda(cudaMemcpy(rms.data(), im.d_rms.ptr, static_cast<size_t>(nchan) * sizeof(float),
+                          cudaMemcpyDeviceToHost),
+               "download rms for single-pulse sigma");
+    double var = 0.0;
+    for (int c = 0; c < nchan; ++c) {
+      const bool active = c < static_cast<int>(im.last_mask_host.size()) &&
+                          im.last_mask_host[static_cast<size_t>(c)] != 0;
+      if (!active) continue;
+      const double r = opts.normalize ? 1.0 : static_cast<double>(rms[static_cast<size_t>(c)]);
+      var += r * r;
+    }
+    sigma = static_cast<float>(std::sqrt(std::max(var, 1e-12)));
+  }
+
+  const size_t per_dm = produced * (sizeof(float) + sizeof(float) + sizeof(unsigned short));
+  const size_t budget = 1ULL << 30;
+  int batch = static_cast<int>(std::max<size_t>(1, budget / std::max<size_t>(per_dm, 1)));
+  batch = std::min<int>(batch, static_cast<int>(ndm));
+  batch = std::min<int>(batch, 64);
+  if (batch < 1) batch = 1;
+  const int len = static_cast<int>(produced);
+  int half_mask = static_cast<int>(std::llround(0.5 * sp.time_tol_s / im.tsamp));
+  half_mask = std::max(half_mask, max_width);
+  half_mask = std::min(half_mask, len - 1);
+
+  for (size_t start = 0; start < ndm; start += static_cast<size_t>(batch)) {
+    const int real = static_cast<int>(std::min<size_t>(static_cast<size_t>(batch), ndm - start));
+    im.d_dedisp.ensure(static_cast<size_t>(real) * produced);
+    {
+      dim3 block(256);
+      dim3 grid(static_cast<unsigned>((produced + 255) / 256), static_cast<unsigned>(real));
+      dedisperse_kernel<<<grid, block>>>(
+          im.d_ch.ptr, im.d_shifts.ptr + start * static_cast<size_t>(nchan), im.d_dedisp.ptr,
+          nchan, static_cast<int>(nsamples), len, real, len);
+      check_cuda(cudaGetLastError(), "dedisperse_kernel(single pulse)");
+    }
+    im.d_sp_snr.ensure(static_cast<size_t>(real) * produced);
+    im.d_sp_width.ensure(static_cast<size_t>(real) * produced);
+    {
+      dim3 block(256);
+      dim3 grid(static_cast<unsigned>((produced + 255) / 256), static_cast<unsigned>(real));
+      boxcar_max_kernel<<<grid, block>>>(im.d_dedisp.ptr, len, real, sigma, max_width,
+                                         im.d_sp_snr.ptr, im.d_sp_width.ptr);
+      check_cuda(cudaGetLastError(), "boxcar_max_kernel");
+    }
+    im.d_peak_val.ensure(static_cast<size_t>(real) * sp.top_events);
+    im.d_peak_idx.ensure(static_cast<size_t>(real) * sp.top_events);
+    im.d_peak_width.ensure(static_cast<size_t>(real) * sp.top_events);
+    for (int it = 0; it < sp.top_events; ++it) {
+      reduce_max_row_kernel<<<real, 256>>>(im.d_sp_snr.ptr, len, 0, len - 1, it,
+                                           sp.top_events, im.d_peak_val.ptr,
+                                           im.d_peak_idx.ptr);
+      check_cuda(cudaGetLastError(), "reduce_max_row_kernel(single pulse)");
+      mask_peaks_kernel<<<real, 256>>>(im.d_sp_snr.ptr, len, im.d_peak_idx.ptr, it,
+                                       sp.top_events, half_mask, 0, len - 1);
+      check_cuda(cudaGetLastError(), "mask_peaks_kernel(single pulse)");
+    }
+    gather_widths_kernel<<<(real + 255) / 256, 256>>>(
+        im.d_sp_width.ptr, len, im.d_peak_idx.ptr, sp.top_events, real, im.d_peak_width.ptr);
+    check_cuda(cudaGetLastError(), "gather_widths_kernel");
+
+    std::vector<float> host_val(static_cast<size_t>(real) * sp.top_events);
+    std::vector<int> host_idx(static_cast<size_t>(real) * sp.top_events);
+    std::vector<unsigned short> host_w(static_cast<size_t>(real) * sp.top_events);
+    check_cuda(cudaMemcpy(host_val.data(), im.d_peak_val.ptr,
+                          host_val.size() * sizeof(float), cudaMemcpyDeviceToHost),
+               "download single-pulse values");
+    check_cuda(cudaMemcpy(host_idx.data(), im.d_peak_idx.ptr,
+                          host_idx.size() * sizeof(int), cudaMemcpyDeviceToHost),
+               "download single-pulse indices");
+    check_cuda(cudaMemcpy(host_w.data(), im.d_peak_width.ptr,
+                          host_w.size() * sizeof(unsigned short), cudaMemcpyDeviceToHost),
+               "download single-pulse widths");
+    for (int r = 0; r < real; ++r) {
+      const double dm = im.dms[start + static_cast<size_t>(r)];
+      for (int it = 0; it < sp.top_events; ++it) {
+        const size_t pos = static_cast<size_t>(r) * sp.top_events + it;
+        if (host_val[pos] >= sp.min_snr && host_idx[pos] >= 0) {
+          SinglePulseEvent e;
+          e.dm = dm;
+          e.time_s =
+              static_cast<double>(global_offset + static_cast<uint64_t>(host_idx[pos])) * im.tsamp;
+          e.snr = host_val[pos];
+          e.width = static_cast<int>(host_w[pos]);
+          e.segment = segment_index;
+          out.push_back(e);
+        }
+      }
+    }
+  }
+  check_cuda(cudaDeviceSynchronize(), "single_pulse_segment sync");
+  return out;
+}
 
 void GpuProcessor::set_dm_trials(const std::vector<double>& dms) {
   Impl& im = *impl_;
