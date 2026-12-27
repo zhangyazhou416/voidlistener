@@ -88,7 +88,7 @@ if(VL_HAVE_CUDA)
     src/core/gpu_processor.cu
   )
   target_include_directories(voidlistener_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(voidlistener_cuda PUBLIC voidlistener_core CUDA::cudart)
+  target_link_libraries(voidlistener_cuda PUBLIC voidlistener_core CUDA::cudart CUDA::cufft)
   target_compile_options(voidlistener_cuda PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
     $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>
@@ -101,6 +101,13 @@ if(VL_HAVE_CUDA)
   add_executable(voidprep apps/voidprep.cpp)
   target_link_libraries(voidprep PRIVATE voidlistener_cuda)
   set_target_properties(voidprep PROPERTIES
+    BUILD_RPATH "${CFITSIO_LIB_DIR}"
+    INSTALL_RPATH "${CFITSIO_LIB_DIR}"
+  )
+
+  add_executable(voidsearch apps/voidsearch.cpp)
+  target_link_libraries(voidsearch PRIVATE voidlistener_cuda)
+  set_target_properties(voidsearch PROPERTIES
     BUILD_RPATH "${CFITSIO_LIB_DIR}"
     INSTALL_RPATH "${CFITSIO_LIB_DIR}"
   )

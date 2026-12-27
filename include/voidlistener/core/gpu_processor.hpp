@@ -21,6 +21,23 @@ struct PreprocessOptions {
   bool zero_dm = false;           // subtract per-sample mean over active channels
 };
 
+struct PeriodicSearchOptions {
+  double fmin_hz = 0.05;
+  double fmax_hz = 0.0;  // <= 0: Nyquist frequency
+  double min_snr = 6.0;
+  int harmonics = 4;     // harmonic summing order (1 = fundamental only)
+  int top_k = 3;         // peaks kept per DM trial per segment
+  int fft_size = 0;      // power of two; must be >= valid samples of the segment
+};
+
+struct PeriodicCandidate {
+  double dm = 0.0;
+  double freq_hz = 0.0;
+  double period_s = 0.0;
+  float snr = 0.0f;
+  int segment = 0;
+};
+
 /// GPU workspace that preprocesses and dedisperses time segments.
 ///
 /// Input segments are host buffers in the same layout produced by
@@ -60,6 +77,16 @@ class GpuProcessor {
   /// @return number of valid (dedispersed) samples produced, == nsamples - lookahead
   size_t process_segment(const float* host_input, size_t nsamples, uint64_t global_offset,
                          const PreprocessOptions& opts);
+
+  /// Periodic (FFT) search of one segment: preprocess like process_segment, then
+  /// for every DM trial dedisperse the segment (zero-padded to fft_size), FFT,
+  /// remove the red-noise baseline, optionally sum harmonics, and extract the
+  /// strongest @sopts.top_k peaks above @sopts.min_snr. Returns candidates.
+  std::vector<PeriodicCandidate> search_segment(const float* host_input, size_t nsamples,
+                                                uint64_t global_offset,
+                                                const PreprocessOptions& opts,
+                                                const PeriodicSearchOptions& sopts,
+                                                int segment_index);
 
   /// Accumulated folded profiles, layout [ndm][nbins], float32.
   std::vector<float> profiles() const;

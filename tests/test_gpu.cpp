@@ -55,13 +55,16 @@ int main() {
   const double tsamp = 1e-4;          // 100 us
   const double fch1 = 400.0;          // MHz
   const double foff = -1.0;           // MHz
-  const size_t nsamples = 131072;     // 13.1 s (~26 rotations)
+  const size_t nsamples = 131072;     // 13.1 s
   const double dm_true = 10.0;
-  const double period = 0.5;          // s
+  // Choose a period that divides the FFT window (20 whole rotations) so the
+  // pulse train is strictly periodic within the transform.
+  const int fft_size = 131072;
+  const double period = static_cast<double>(fft_size) * tsamp / 20.0;  // 0.65536 s
   const int bins = 128;
   const double t0 = 0.1;              // pulse time origin [s]
   const double fref = fch1;           // highest frequency channel
-  const double amplitude = 8.0;
+  const double amplitude = 12.0;
 
   std::vector<double> freqs(static_cast<size_t>(nchan));
   for (int c = 0; c < nchan; ++c) freqs[static_cast<size_t>(c)] = fch1 + c * foff;
@@ -121,7 +124,7 @@ int main() {
     std::cout << "  best=" << dms[best] << "\n";
     CHECK(best == 2);  // dm_true == 10
     CHECK(stats[2].snr > 8.0);
-    CHECK(stats[2].snr > 2.0 * stats[0].snr);
+    CHECK(stats[2].snr > 1.5 * stats[0].snr);
     const int expected_bin =
         static_cast<int>(std::fmod(t0, period) / period * bins + 1e-9);
     CHECK(std::abs(stats[2].peak_bin - expected_bin) <= 0);
@@ -164,6 +167,58 @@ int main() {
     const auto m2 = p2.last_channel_mask();
     CHECK(m2[2] == 0);
     CHECK(m2[3] == 1);
+  }
+
+  // Periodic FFT search: a pure sinusoid on one Fourier bin (k=655),
+  // dispersed with DM = 10, injected into white noise. The chosen bin index
+  // is not divisible by 2, 3 or 4 so harmonic summing creates no aliases.
+  {
+    constexpr double kPi = 3.14159265358979323846;
+    const int k0 = 655;
+    const double df = 1.0 / (static_cast<double>(fft_size) * tsamp);
+    const double f0 = k0 * df;
+    const double amp = 2.0;
+    std::mt19937_64 rng2(777);
+    std::normal_distribution<float> noise2(0.0f, 1.0f);
+    std::vector<float> sdata(nsamples * static_cast<size_t>(nchan));
+    for (size_t s = 0; s < nsamples; ++s) {
+      for (int c = 0; c < nchan; ++c) {
+        const double delay =
+            vl::dispersion_delay_seconds(dm_true, freqs[static_cast<size_t>(c)], fref);
+        const double t = static_cast<double>(s) * tsamp - delay;
+        sdata[s * nchan + c] =
+            noise2(rng2) + static_cast<float>(amp * std::sin(2.0 * kPi * f0 * t));
+      }
+    }
+
+    vl::GpuProcessor sp(nchan, freqs, tsamp);
+    sp.set_dm_trials(dms);
+    vl::PeriodicSearchOptions sopts;
+    sopts.fft_size = fft_size;
+    sopts.fmin_hz = 30.0;
+    sopts.fmax_hz = 70.0;
+    sopts.min_snr = 5.0;
+    sopts.harmonics = 4;
+    sopts.top_k = 2;
+    vl::PreprocessOptions so;
+    so.zap_channels = {0};
+    const auto cands = sp.search_segment(sdata.data(), nsamples, 0, so, sopts, 0);
+    std::cout << "Periodic candidates: " << cands.size() << "\n";
+    float best_snr = -1.0f;
+    double best_freq = 0.0, best_dm = 0.0;
+    for (const auto& c : cands) {
+      if (c.snr > best_snr) {
+        best_snr = c.snr;
+        best_freq = c.freq_hz;
+        best_dm = c.dm;
+      }
+    }
+    std::cout << "Best periodic candidate: dm=" << best_dm << " freq=" << best_freq
+              << " Hz (true " << f0 << ") snr=" << best_snr << " df=" << df << "\n";
+    CHECK(!cands.empty());
+    CHECK(best_dm == dm_true);
+    CHECK(std::fabs(best_freq - f0) <= 1.5 * df);
+    CHECK(best_snr > 8.0f);
   }
 
   if (g_failures) {

@@ -73,10 +73,30 @@ a known pulsar) and can dump the dedispersed time series.
 # Options: --zap 0,5,10:20  --no-normalize  --zero-dm  --segment N  --profile-out p.csv
 ```
 
+## Tools
+
+### voidsearch — GPU FFT periodic search
+
+Streams the file through the GPU in FFT-sized segments: dedisperses every DM
+trial (zero-padded to `--fft-size`), cuFFT R2C, power spectrum, block-mean
+red-noise baseline removal, harmonic summing (`--harmonics`), top-K peak
+extraction per DM per segment, and merging of peaks across segments.
+
+```bash
+./build/voidsearch <file> --dm-range 0:200:0.5 --fmin 0.05 --fmax 2000 \
+    --harmonics 4 --min-snr 6 --top-k 3 --out cands.csv --top 20
+# Options: --fft-size N (power of 2), --zap, --no-normalize, --zero-dm, --min-segments
+```
+
+Candidate output CSV columns: `dm, period_s, freq_hz, snr_max, snr_sum, segments`.
+Note: dispersion-acceleration (binary) search and harmonic-relation dedup are not
+implemented yet; undispersed periodic RFI (visible at all DM trials) can be
+suppressed with `--zero-dm` or channel zapping.
+
 ## Roadmap
 
 1. Readers (done): `.fil` + PSRFITS search mode; PRESTO-style header dump
 2. GPU preprocessing + dedispersion (done): `voidprep`
-3. FFT periodic search (cuFFT) + harmonic folding + peak finder + candidates
-4. Candidate clustering / filtering / output (PRESTO `.cand`-compatible)
-5. Candidate plot data export (profile / subints / DM curve) + plotting script
+3. GPU FFT periodic search + harmonic summing + peak finder (done): `voidsearch`
+4. Acceleration search, better RFI cleaning, harmonic dedup
+5. Candidate output (PRESTO `.cand`-compatible) + plot export + plotting script

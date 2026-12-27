@@ -1,6 +1,7 @@
 #include "voidlistener/core/gpu_processor.hpp"
 
 #include <cuda_runtime.h>
+#include <cufft.h>
 
 #include <algorithm>
 #include <cmath>
@@ -173,7 +174,7 @@ __global__ void count_active_kernel(const unsigned char* __restrict__ mask, int 
 __global__ void dedisperse_kernel(const float* __restrict__ ch,
                                   const float* __restrict__ shifts,
                                   float* __restrict__ out, int nchan, int nsamp_in,
-                                  int out_len, int ndm) {
+                                  int out_len, int ndm, int out_stride) {
   const int dm = blockIdx.y;
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= out_len || dm >= ndm) return;
@@ -191,7 +192,7 @@ __global__ void dedisperse_kernel(const float* __restrict__ ch,
       if (f > 0.0f && p + 1 < nsamp_in) sum += row[p + 1] * f;
     }
   }
-  out[static_cast<size_t>(dm) * out_len + t] = sum;
+  out[static_cast<size_t>(dm) * out_stride + t] = sum;
 }
 
 // Fold dedispersed series into nbins profiles, accumulating into global profiles.
@@ -222,6 +223,146 @@ __global__ void fold_kernel(const float* __restrict__ dedisp, int len, long long
     if (v != 0.0f) atomicAdd(&dst[b], v);
   }
   (void)global_start;
+}
+
+// ---------------------------------------------------------------- search kernels
+
+// |FT|^2 for batch rows of nfreq complex bins.
+__global__ void power_spectrum_kernel(const cufftComplex* __restrict__ fc,
+                                      float* __restrict__ power, int nfreq, int batch) {
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t total = static_cast<size_t>(batch) * nfreq;
+  if (idx >= total) return;
+  const float re = fc[idx].x;
+  const float im = fc[idx].y;
+  power[idx] = re * re + im * im;
+}
+
+// Mean power in each of nblocks frequency blocks, per DM row.
+__global__ void block_mean_kernel(const float* __restrict__ power, int nfreq, int nblocks,
+                                  int block_len, float* __restrict__ block_means) {
+  const int row = blockIdx.y;
+  const int blk = blockIdx.x;
+  const int start = blk * block_len;
+  const int end = min(nfreq, start + block_len);
+  double sum = 0.0;
+  const float* row_ptr = power + static_cast<size_t>(row) * nfreq;
+  for (int k = start + threadIdx.x; k < end; k += blockDim.x) sum += row_ptr[k];
+  __shared__ double s[256];
+  s[threadIdx.x] = sum;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) s[threadIdx.x] += s[threadIdx.x + stride];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    const int count = end - start;
+    block_means[static_cast<size_t>(row) * nblocks + blk] =
+        count > 0 ? static_cast<float>(s[0] / count) : 1.0f;
+  }
+}
+
+// Divide the power spectrum by a linearly interpolated block-mean baseline.
+__global__ void normalize_spectrum_kernel(const float* __restrict__ power,
+                                          const float* __restrict__ block_means,
+                                          float* __restrict__ pn, int nfreq, int nblocks,
+                                          int block_len, int batch) {
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t total = static_cast<size_t>(batch) * nfreq;
+  if (idx >= total) return;
+  const int row = static_cast<int>(idx / static_cast<size_t>(nfreq));
+  const int k = static_cast<int>(idx % static_cast<size_t>(nfreq));
+  const float* means = block_means + static_cast<size_t>(row) * nblocks;
+  const int blk = min(k / block_len, nblocks - 1);
+  const float center = (static_cast<float>(blk) + 0.5f) * static_cast<float>(block_len);
+  float smooth;
+  if (k <= center || blk == 0) {
+    if (blk == 0) {
+      smooth = means[0];
+    } else {
+      const float cprev = (static_cast<float>(blk) - 0.5f) * static_cast<float>(block_len);
+      const float t = (static_cast<float>(k) - cprev) / (center - cprev);
+      smooth = means[blk - 1] * (1.0f - t) + means[blk] * t;
+    }
+  } else {
+    if (blk == nblocks - 1) {
+      smooth = means[nblocks - 1];
+    } else {
+      const float cnext = (static_cast<float>(blk) + 1.5f) * static_cast<float>(block_len);
+      const float t = (static_cast<float>(k) - center) / (cnext - center);
+      smooth = means[blk] * (1.0f - t) + means[blk + 1] * t;
+    }
+  }
+  pn[idx] = (smooth > 0.0f) ? (power[idx] / smooth) : 0.0f;
+}
+
+// Combined fundamental + harmonic-summed S/N spectrum.
+__global__ void harmonic_snr_kernel(const float* __restrict__ pn, float* __restrict__ snr,
+                                    int nfreq, int batch, int harmonics, int kmin, int kmax) {
+  const int row = blockIdx.y;
+  const int k = kmin + blockIdx.x * blockDim.x + threadIdx.x;
+  if (row >= batch || k > kmax) return;
+  const float* row_pn = pn + static_cast<size_t>(row) * nfreq;
+  float sum = 0.0f;
+  int count = 0;
+  for (int h = 1; h <= harmonics; ++h) {
+    const int kk = h * k;
+    if (kk >= nfreq) break;
+    sum += row_pn[kk];
+    ++count;
+  }
+  const float snr_fund = row_pn[k] - 1.0f;
+  const float snr_harm =
+      count > 0 ? (sum - static_cast<float>(count)) / sqrtf(static_cast<float>(count)) : 0.0f;
+  snr[static_cast<size_t>(row) * nfreq + k] = fmaxf(snr_fund, snr_harm);
+}
+
+// One block per DM row: find max value/index within [kmin, kmax].
+__global__ void reduce_max_row_kernel(const float* __restrict__ snr, int nfreq, int kmin,
+                                      int kmax, int slot, int top_k, float* __restrict__ out_val,
+                                      int* __restrict__ out_idx) {
+  const int row = blockIdx.x;
+  const float* row_ptr = snr + static_cast<size_t>(row) * nfreq;
+  float best = -1e30f;
+  int best_k = kmin;
+  for (int k = kmin + threadIdx.x; k <= kmax; k += blockDim.x) {
+    const float v = row_ptr[k];
+    if (v > best) {
+      best = v;
+      best_k = k;
+    }
+  }
+  __shared__ float sval[256];
+  __shared__ int sidx[256];
+  sval[threadIdx.x] = best;
+  sidx[threadIdx.x] = best_k;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) {
+      if (sval[threadIdx.x + stride] > sval[threadIdx.x]) {
+        sval[threadIdx.x] = sval[threadIdx.x + stride];
+        sidx[threadIdx.x] = sidx[threadIdx.x + stride];
+      }
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    const size_t pos = static_cast<size_t>(row) * top_k + slot;
+    out_val[pos] = sval[0];
+    out_idx[pos] = sidx[0];
+  }
+}
+
+// Suppress a peak neighborhood in the S/N spectrum (in place).
+__global__ void mask_peaks_kernel(float* __restrict__ snr, int nfreq,
+                                  const int* __restrict__ peak_idx, int slot, int top_k,
+                                  int half_width, int kmin, int kmax) {
+  const int row = blockIdx.x;
+  const int center = peak_idx[static_cast<size_t>(row) * top_k + slot];
+  const int lo = max(kmin, center - half_width);
+  const int hi = min(kmax, center + half_width);
+  float* row_ptr = snr + static_cast<size_t>(row) * nfreq;
+  for (int k = lo + threadIdx.x; k <= hi; k += blockDim.x) row_ptr[k] = -1e30f;
 }
 
 }  // namespace
@@ -261,6 +402,20 @@ struct GpuProcessor::Impl {
 
   std::vector<unsigned char> last_mask_host;
 
+  // periodic search workspace
+  DeviceBuffer<float> d_sdedisp;     // [batch][fft_size]
+  DeviceBuffer<cufftComplex> d_fc;   // [batch][nfreq]
+  DeviceBuffer<float> d_power;       // [batch][nfreq]
+  DeviceBuffer<float> d_pn;          // [batch][nfreq]
+  DeviceBuffer<float> d_snr;         // [batch][nfreq]
+  DeviceBuffer<float> d_blkmeans;    // [batch][nblocks]
+  DeviceBuffer<float> d_shifts_pad;  // [padded_ndm][nchan]
+  DeviceBuffer<float> d_peak_val;    // [batch][top_k]
+  DeviceBuffer<int> d_peak_idx;      // [batch][top_k]
+  cufftHandle fft_plan = 0;
+  int fft_plan_len = 0;
+  int fft_plan_batch = 0;
+
   Impl(int nch, const std::vector<double>& chan_freqs, double ts)
       : nchan(nch), tsamp(ts) {
     if (nchan <= 0) throw std::runtime_error("GpuProcessor: nchan must be > 0");
@@ -280,6 +435,10 @@ struct GpuProcessor::Impl {
     last_mask_host.assign(static_cast<size_t>(nchan), 1);
   }
 
+  ~Impl() {
+    if (fft_plan) cufftDestroy(fft_plan);
+  }
+
   void compute_shifts(double dm, std::vector<float>& out) const {
     out.resize(static_cast<size_t>(nchan));
     for (int c = 0; c < nchan; ++c) {
@@ -287,6 +446,75 @@ struct GpuProcessor::Impl {
       if (shift < 0.0) shift = 0.0;
       out[c] = static_cast<float>(shift);
     }
+  }
+
+  // Upload + transpose + per-channel normalization + channel mask + optional
+  // zero-DM. Returns valid sample count (nsamples - lookahead) and leaves
+  // channel-major preprocessed data in d_ch.
+  size_t preprocess_segment(const float* host_input, size_t nsamples,
+                            const PreprocessOptions& opts) {
+    if (!host_input) throw std::runtime_error("GpuProcessor: null input");
+    if (nsamples <= lookahead) return 0;
+    const int nsamp_in = static_cast<int>(nsamples);
+    const int nchan = this->nchan;
+
+    // 1) upload sample-major input and transpose to channel-major
+    d_input.ensure(nsamples * static_cast<size_t>(nchan));
+    check_cuda(cudaMemcpy(d_input.ptr, host_input,
+                          nsamples * static_cast<size_t>(nchan) * sizeof(float),
+                          cudaMemcpyHostToDevice),
+               "upload segment");
+    d_ch.ensure(nsamples * static_cast<size_t>(nchan));
+    {
+      dim3 block(32, 32);
+      dim3 grid((nchan + 31) / 32, (nsamp_in + 31) / 32);
+      transpose_kernel<<<grid, block>>>(d_input.ptr, d_ch.ptr, nsamp_in, nchan);
+      check_cuda(cudaGetLastError(), "transpose_kernel");
+    }
+
+    // 2) channel statistics
+    channel_stats_kernel<<<nchan, 256>>>(d_ch.ptr, nsamp_in, d_mean.ptr, d_rms.ptr);
+    check_cuda(cudaGetLastError(), "channel_stats_kernel");
+
+    // 3) build channel mask: user zap list + finite/non-zero rms
+    {
+      std::vector<unsigned char> user_mask(static_cast<size_t>(nchan), 1);
+      for (int c : opts.zap_channels) {
+        if (c >= 0 && c < nchan) user_mask[static_cast<size_t>(c)] = 0;
+      }
+      check_cuda(cudaMemcpy(d_user_mask.ptr, user_mask.data(),
+                            static_cast<size_t>(nchan) * sizeof(unsigned char),
+                            cudaMemcpyHostToDevice),
+                 "upload user mask");
+      const int threads = 128;
+      build_mask_kernel<<<(nchan + threads - 1) / threads, threads>>>(
+          d_rms.ptr, nchan, d_user_mask.ptr, d_mask.ptr);
+      check_cuda(cudaGetLastError(), "build_mask_kernel");
+      check_cuda(cudaMemcpy(last_mask_host.data(), d_mask.ptr,
+                            static_cast<size_t>(nchan) * sizeof(unsigned char),
+                            cudaMemcpyDeviceToHost),
+                 "download mask");
+    }
+
+    // 4) per-channel baseline subtraction / rms normalization (masked -> 0)
+    {
+      dim3 block(256);
+      dim3 grid(static_cast<unsigned>((nsamp_in + 255) / 256), static_cast<unsigned>(nchan));
+      normalize_kernel<<<grid, block>>>(d_ch.ptr, nsamp_in, nchan, d_mean.ptr, d_rms.ptr,
+                                        d_mask.ptr, opts.normalize ? 1 : 0);
+      check_cuda(cudaGetLastError(), "normalize_kernel");
+    }
+
+    // 5) zero-DM subtraction over active channels
+    if (opts.zero_dm) {
+      count_active_kernel<<<1, 256>>>(d_mask.ptr, nchan, d_counts.ptr);
+      check_cuda(cudaGetLastError(), "count_active_kernel");
+      const int threads = 256;
+      const int blocks = (nsamp_in + threads - 1) / threads;
+      zero_dm_kernel<<<blocks, threads>>>(d_ch.ptr, nsamp_in, nchan, d_mask.ptr, d_counts.ptr);
+      check_cuda(cudaGetLastError(), "zero_dm_kernel");
+    }
+    return nsamples - lookahead;
   }
 };
 
@@ -357,67 +585,11 @@ size_t GpuProcessor::process_segment(const float* host_input, size_t nsamples,
   if (!host_input) throw std::runtime_error("GpuProcessor: null input");
   if (nsamples <= im.lookahead) return 0;
   const int nsamp_in = static_cast<int>(nsamples);
-  const size_t out_len = nsamples - im.lookahead;
   const size_t ndm = im.dms.size();
   const int nchan = im.nchan;
 
-  // 1) upload sample-major input and transpose to channel-major
-  im.d_input.ensure(nsamples * static_cast<size_t>(nchan));
-  check_cuda(cudaMemcpy(im.d_input.ptr, host_input,
-                        nsamples * static_cast<size_t>(nchan) * sizeof(float),
-                        cudaMemcpyHostToDevice),
-             "upload segment");
-  im.d_ch.ensure(nsamples * static_cast<size_t>(nchan));
-  {
-    dim3 block(32, 32);
-    dim3 grid((nchan + 31) / 32, (nsamp_in + 31) / 32);
-    transpose_kernel<<<grid, block>>>(im.d_input.ptr, im.d_ch.ptr, nsamp_in, nchan);
-    check_cuda(cudaGetLastError(), "transpose_kernel");
-  }
-
-  // 2) channel statistics
-  channel_stats_kernel<<<nchan, 256>>>(im.d_ch.ptr, nsamp_in, im.d_mean.ptr, im.d_rms.ptr);
-  check_cuda(cudaGetLastError(), "channel_stats_kernel");
-
-  // 3) build channel mask: user zap list + finite/non-zero rms
-  {
-    std::vector<unsigned char> user_mask(static_cast<size_t>(nchan), 1);
-    for (int c : opts.zap_channels) {
-      if (c >= 0 && c < nchan) user_mask[static_cast<size_t>(c)] = 0;
-    }
-    check_cuda(cudaMemcpy(im.d_user_mask.ptr, user_mask.data(),
-                          static_cast<size_t>(nchan) * sizeof(unsigned char),
-                          cudaMemcpyHostToDevice),
-               "upload user mask");
-    const int threads = 128;
-    build_mask_kernel<<<(nchan + threads - 1) / threads, threads>>>(
-        im.d_rms.ptr, nchan, im.d_user_mask.ptr, im.d_mask.ptr);
-    check_cuda(cudaGetLastError(), "build_mask_kernel");
-    check_cuda(cudaMemcpy(im.last_mask_host.data(), im.d_mask.ptr,
-                          static_cast<size_t>(nchan) * sizeof(unsigned char),
-                          cudaMemcpyDeviceToHost),
-               "download mask");
-  }
-
-  // 4) per-channel baseline subtraction / rms normalization (masked -> 0)
-  {
-    dim3 block(256);
-    dim3 grid(static_cast<unsigned>((nsamp_in + 255) / 256), static_cast<unsigned>(nchan));
-    normalize_kernel<<<grid, block>>>(im.d_ch.ptr, nsamp_in, nchan, im.d_mean.ptr,
-                                      im.d_rms.ptr, im.d_mask.ptr, opts.normalize ? 1 : 0);
-    check_cuda(cudaGetLastError(), "normalize_kernel");
-  }
-
-  // 5) zero-DM subtraction over active channels
-  if (opts.zero_dm) {
-    count_active_kernel<<<1, 256>>>(im.d_mask.ptr, nchan, im.d_counts.ptr);
-    check_cuda(cudaGetLastError(), "count_active_kernel");
-    const int threads = 256;
-    const int blocks = (nsamp_in + threads - 1) / threads;
-    zero_dm_kernel<<<blocks, threads>>>(im.d_ch.ptr, nsamp_in, nchan, im.d_mask.ptr,
-                                        im.d_counts.ptr);
-    check_cuda(cudaGetLastError(), "zero_dm_kernel");
-  }
+  const size_t out_len = im.preprocess_segment(host_input, nsamples, opts);
+  if (out_len == 0) return 0;
 
   // 6) dedispersion for all DM trials
   if (ndm > 0) {
@@ -426,7 +598,7 @@ size_t GpuProcessor::process_segment(const float* host_input, size_t nsamples,
     dim3 grid(static_cast<unsigned>((out_len + 255) / 256), static_cast<unsigned>(ndm));
     dedisperse_kernel<<<grid, block>>>(im.d_ch.ptr, im.d_shifts.ptr, im.d_dedisp.ptr, nchan,
                                        nsamp_in, static_cast<int>(out_len),
-                                       static_cast<int>(ndm));
+                                       static_cast<int>(ndm), static_cast<int>(out_len));
     check_cuda(cudaGetLastError(), "dedisperse_kernel");
   }
 
@@ -453,7 +625,8 @@ size_t GpuProcessor::process_segment(const float* host_input, size_t nsamples,
     dim3 block(256);
     dim3 grid(static_cast<unsigned>((out_len + 255) / 256), 1);
     dedisperse_kernel<<<grid, block>>>(im.d_ch.ptr, im.d_dump_shifts.ptr, im.d_dump_out.ptr,
-                                       nchan, nsamp_in, static_cast<int>(out_len), 1);
+                                       nchan, nsamp_in, static_cast<int>(out_len), 1,
+                                       static_cast<int>(out_len));
     check_cuda(cudaGetLastError(), "dedisperse_kernel(dump)");
     const size_t old = im.dumped_host.size();
     im.dumped_host.resize(old + out_len);
@@ -464,6 +637,164 @@ size_t GpuProcessor::process_segment(const float* host_input, size_t nsamples,
 
   check_cuda(cudaDeviceSynchronize(), "process_segment sync");
   return out_len;
+}
+
+std::vector<PeriodicCandidate> GpuProcessor::search_segment(
+    const float* host_input, size_t nsamples, uint64_t global_offset,
+    const PreprocessOptions& opts, const PeriodicSearchOptions& sopts, int segment_index) {
+  (void)global_offset;
+  Impl& im = *impl_;
+  std::vector<PeriodicCandidate> out;
+  if (!host_input) throw std::runtime_error("GpuProcessor: null input");
+  if (nsamples <= im.lookahead || im.dms.empty()) return out;
+  const int fft_size = sopts.fft_size;
+  if (fft_size <= 0 || (fft_size & (fft_size - 1)) != 0) {
+    throw std::runtime_error("search_segment: fft_size must be a positive power of two");
+  }
+  if (sopts.harmonics < 1) throw std::runtime_error("search_segment: harmonics must be >= 1");
+  if (sopts.top_k < 1) throw std::runtime_error("search_segment: top_k must be >= 1");
+  const size_t out_len = nsamples - im.lookahead;
+  if (out_len > static_cast<size_t>(fft_size)) {
+    throw std::runtime_error("search_segment: segment valid samples exceed fft_size");
+  }
+  const int nfreq = fft_size / 2 + 1;
+  const double df = 1.0 / (static_cast<double>(fft_size) * im.tsamp);
+  const double fmax_hz = sopts.fmax_hz > 0.0 ? sopts.fmax_hz : 0.5 / im.tsamp;
+  int kmin = static_cast<int>(std::ceil(sopts.fmin_hz / df));
+  int kmax = static_cast<int>(std::floor(fmax_hz / df));
+  kmin = std::max(1, kmin);
+  kmax = std::min(nfreq - 1, kmax);
+  if (kmax < kmin) return out;
+
+  const size_t ndm = im.dms.size();
+  const size_t per_dm = static_cast<size_t>(fft_size) * sizeof(float) +
+                        static_cast<size_t>(nfreq) * sizeof(cufftComplex) +
+                        3 * static_cast<size_t>(nfreq) * sizeof(float);
+  const size_t budget = 1ULL << 30;  // 1 GiB for search workspace
+  int batch = static_cast<int>(std::max<size_t>(1, budget / per_dm));
+  batch = std::min<int>(batch, static_cast<int>(ndm));
+  batch = std::min<int>(batch, 256);
+  if (batch < 1) batch = 1;
+  const size_t padded_ndm = ((ndm + static_cast<size_t>(batch) - 1) /
+                             static_cast<size_t>(batch)) *
+                            static_cast<size_t>(batch);
+
+  // Preprocess once for this segment.
+  const size_t produced = im.preprocess_segment(host_input, nsamples, opts);
+  if (produced == 0) return out;
+
+  // Upload padded shifts (extra rows are zero-padded dummy DM trials).
+  std::vector<float> shifts_pad(padded_ndm * static_cast<size_t>(im.nchan), 0.0f);
+  std::memcpy(shifts_pad.data(), im.shifts_host.data(),
+              im.shifts_host.size() * sizeof(float));
+  im.d_shifts_pad.ensure(shifts_pad.size());
+  check_cuda(cudaMemcpy(im.d_shifts_pad.ptr, shifts_pad.data(),
+                        shifts_pad.size() * sizeof(float), cudaMemcpyHostToDevice),
+             "upload padded shifts");
+
+  // Create cuFFT plan for the fixed batch size.
+  if (im.fft_plan == 0 || im.fft_plan_len != fft_size || im.fft_plan_batch != batch) {
+    if (im.fft_plan) cufftDestroy(im.fft_plan);
+    const cufftResult st = cufftPlan1d(&im.fft_plan, fft_size, CUFFT_R2C, batch);
+    if (st != CUFFT_SUCCESS) {
+      throw std::runtime_error("cufftPlan1d failed with code " + std::to_string(st));
+    }
+    im.fft_plan_len = fft_size;
+    im.fft_plan_batch = batch;
+  }
+
+  im.d_sdedisp.ensure(static_cast<size_t>(batch) * fft_size);
+  im.d_fc.ensure(static_cast<size_t>(batch) * nfreq);
+  im.d_power.ensure(static_cast<size_t>(batch) * nfreq);
+  im.d_pn.ensure(static_cast<size_t>(batch) * nfreq);
+  im.d_snr.ensure(static_cast<size_t>(batch) * nfreq);
+  const int nblocks = std::min(64, std::max(1, nfreq / 16));
+  const int block_len = (nfreq + nblocks - 1) / nblocks;
+  im.d_blkmeans.ensure(static_cast<size_t>(batch) * nblocks);
+  im.d_peak_val.ensure(static_cast<size_t>(batch) * sopts.top_k);
+  im.d_peak_idx.ensure(static_cast<size_t>(batch) * sopts.top_k);
+  const int half_width = 8;
+
+  for (size_t start = 0; start < ndm; start += batch) {
+    const int real = static_cast<int>(std::min<size_t>(static_cast<size_t>(batch), ndm - start));
+    check_cuda(cudaMemset(im.d_sdedisp.ptr, 0,
+                          static_cast<size_t>(batch) * fft_size * sizeof(float)),
+               "memset search dedisp");
+
+    {
+      dim3 block(256);
+      dim3 grid(static_cast<unsigned>((produced + 255) / 256), static_cast<unsigned>(batch));
+      dedisperse_kernel<<<grid, block>>>(
+          im.d_ch.ptr, im.d_shifts_pad.ptr + start * static_cast<size_t>(im.nchan),
+          im.d_sdedisp.ptr, im.nchan, static_cast<int>(nsamples), static_cast<int>(produced),
+          batch, fft_size);
+      check_cuda(cudaGetLastError(), "dedisperse_kernel(search)");
+    }
+
+    {
+      const cufftResult st = cufftExecR2C(
+          im.fft_plan, reinterpret_cast<cufftReal*>(im.d_sdedisp.ptr), im.d_fc.ptr);
+      if (st != CUFFT_SUCCESS) {
+        throw std::runtime_error("cufftExecR2C failed with code " + std::to_string(st));
+      }
+    }
+
+    const size_t total_bins = static_cast<size_t>(batch) * nfreq;
+    const unsigned bin_blocks = static_cast<unsigned>((total_bins + 255) / 256);
+    power_spectrum_kernel<<<bin_blocks, 256>>>(im.d_fc.ptr, im.d_power.ptr, nfreq, batch);
+    {
+      dim3 grid(static_cast<unsigned>(nblocks), static_cast<unsigned>(batch));
+      block_mean_kernel<<<grid, 256>>>(im.d_power.ptr, nfreq, nblocks, block_len,
+                                       im.d_blkmeans.ptr);
+    }
+    normalize_spectrum_kernel<<<bin_blocks, 256>>>(im.d_power.ptr, im.d_blkmeans.ptr,
+                                                   im.d_pn.ptr, nfreq, nblocks, block_len,
+                                                   batch);
+    {
+      const int nk = kmax - kmin + 1;
+      dim3 grid(static_cast<unsigned>((nk + 255) / 256), static_cast<unsigned>(batch));
+      harmonic_snr_kernel<<<grid, 256>>>(im.d_pn.ptr, im.d_snr.ptr, nfreq, batch,
+                                         sopts.harmonics, kmin, kmax);
+    }
+    check_cuda(cudaGetLastError(), "search spectrum kernels");
+
+    for (int it = 0; it < sopts.top_k; ++it) {
+      reduce_max_row_kernel<<<batch, 256>>>(im.d_snr.ptr, nfreq, kmin, kmax, it, sopts.top_k,
+                                            im.d_peak_val.ptr, im.d_peak_idx.ptr);
+      check_cuda(cudaGetLastError(), "reduce_max_row_kernel");
+      mask_peaks_kernel<<<batch, 256>>>(im.d_snr.ptr, nfreq, im.d_peak_idx.ptr, it,
+                                        sopts.top_k, half_width, kmin, kmax);
+      check_cuda(cudaGetLastError(), "mask_peaks_kernel");
+    }
+
+    std::vector<float> host_val(static_cast<size_t>(batch) * sopts.top_k);
+    std::vector<int> host_idx(static_cast<size_t>(batch) * sopts.top_k);
+    check_cuda(cudaMemcpy(host_val.data(), im.d_peak_val.ptr,
+                          host_val.size() * sizeof(float), cudaMemcpyDeviceToHost),
+               "download peak values");
+    check_cuda(cudaMemcpy(host_idx.data(), im.d_peak_idx.ptr, host_idx.size() * sizeof(int),
+                          cudaMemcpyDeviceToHost),
+               "download peak indices");
+
+    for (int r = 0; r < real; ++r) {
+      const double dm = im.dms[start + static_cast<size_t>(r)];
+      for (int it = 0; it < sopts.top_k; ++it) {
+        const size_t pos = static_cast<size_t>(r) * sopts.top_k + it;
+        if (host_val[pos] >= sopts.min_snr) {
+          PeriodicCandidate c;
+          c.dm = dm;
+          c.freq_hz = static_cast<double>(host_idx[pos]) * df;
+          c.period_s = c.freq_hz > 0.0 ? 1.0 / c.freq_hz : 0.0;
+          c.snr = host_val[pos];
+          c.segment = segment_index;
+          out.push_back(c);
+        }
+      }
+    }
+  }
+
+  check_cuda(cudaDeviceSynchronize(), "search_segment sync");
+  return out;
 }
 
 std::vector<float> GpuProcessor::profiles() const {

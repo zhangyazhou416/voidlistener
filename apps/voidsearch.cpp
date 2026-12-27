@@ -1,0 +1,368 @@
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <vector>
+
+#include "voidlistener/core/gpu_processor.hpp"
+#include "voidlistener/io/data_source.hpp"
+
+namespace {
+
+void print_usage(const char* prog) {
+  std::cout
+      << "Usage: " << prog << " <file> [options]\n"
+      << "  GPU FFT periodic search over a DM trial range.\n\n"
+      << "  DM trials (one required):\n"
+      << "    --dm <value>                    single DM trial [pc/cm^3]\n"
+      << "    --dm-range <start:end:step>     linear DM trials (inclusive)\n"
+      << "  Search:\n"
+      << "    --fft-size <N>                  FFT length (power of two; default auto)\n"
+      << "    --harmonics <H>                 harmonic summing order (default 4)\n"
+      << "    --min-snr <S>                   per-segment peak threshold (default 6.0)\n"
+      << "    --top-k <K>                     peaks kept per DM per segment (default 3)\n"
+      << "    --fmin <Hz>                     minimum search frequency (default 0.05)\n"
+      << "    --fmax <Hz>                     maximum search frequency (default Nyquist)\n"
+      << "    --min-segments <N>              only keep candidates seen in >= N segments (default 1)\n"
+      << "    --out <file.csv>                write merged candidate list as CSV\n"
+      << "    --top <K>                       show top K candidates (default 20)\n"
+      << "  Preprocessing:\n"
+      << "    --zap <list>                    channels to zap, e.g. 0,5,10:20\n"
+      << "    --no-normalize                  disable per-channel mean/rms normalization\n"
+      << "    --zero-dm                       enable zero-DM subtraction\n";
+}
+
+std::vector<int> parse_int_list(const std::string& spec) {
+  std::vector<int> out;
+  size_t pos = 0;
+  while (pos <= spec.size()) {
+    size_t comma = spec.find(',', pos);
+    if (comma == std::string::npos) comma = spec.size();
+    const std::string item = spec.substr(pos, comma - pos);
+    if (!item.empty()) {
+      const size_t c1 = item.find(':');
+      if (c1 == std::string::npos) {
+        out.push_back(std::atoi(item.c_str()));
+      } else {
+        const int a = std::atoi(item.substr(0, c1).c_str());
+        const size_t c2 = item.find(':', c1 + 1);
+        const int b = (c2 == std::string::npos)
+                          ? std::atoi(item.substr(c1 + 1).c_str())
+                          : std::atoi(item.substr(c1 + 1, c2 - c1 - 1).c_str());
+        const int step = (c2 == std::string::npos)
+                             ? 1
+                             : std::atoi(item.substr(c2 + 1).c_str());
+        if (step > 0) {
+          for (int c = a; c <= b; c += step) out.push_back(c);
+        }
+      }
+    }
+    pos = comma + 1;
+  }
+  return out;
+}
+
+bool parse_dm_range(const std::string& spec, std::vector<double>& dms) {
+  const size_t c1 = spec.find(':');
+  if (c1 == std::string::npos) return false;
+  const size_t c2 = spec.find(':', c1 + 1);
+  if (c2 == std::string::npos) return false;
+  const double start = std::atof(spec.substr(0, c1).c_str());
+  const double end = std::atof(spec.substr(c1 + 1, c2 - c1 - 1).c_str());
+  const double step = std::atof(spec.substr(c2 + 1).c_str());
+  if (!(step > 0.0) || end < start) return false;
+  dms.clear();
+  const size_t n = static_cast<size_t>(std::floor((end - start) / step + 1e-9)) + 1;
+  for (size_t i = 0; i < n; ++i) dms.push_back(start + static_cast<double>(i) * step);
+  return true;
+}
+
+size_t next_pow2(size_t x) {
+  size_t p = 1;
+  while (p < x) p <<= 1;
+  return p;
+}
+
+struct MergedCandidate {
+  double dm = 0.0;
+  double freq_hz = 0.0;
+  double period_s = 0.0;
+  float snr_max = 0.0f;
+  double snr_sum = 0.0;
+  int segments = 0;
+};
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc < 2) {
+    print_usage(argv[0]);
+    return 1;
+  }
+
+  std::string path;
+  std::vector<double> dms;
+  int fft_size = 0;
+  int harmonics = 4;
+  double min_snr = 6.0;
+  int top_k = 3;
+  double fmin = 0.05;
+  double fmax = 0.0;
+  int min_segments = 1;
+  std::string out_csv;
+  int top_show = 20;
+  std::vector<int> zap_list;
+  bool normalize = true;
+  bool zero_dm = false;
+
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    auto need = [&](const char* name) -> std::string {
+      if (i + 1 >= argc) {
+        std::cerr << "Missing value for " << name << "\n";
+        std::exit(1);
+      }
+      return argv[++i];
+    };
+    if (arg == "-h" || arg == "--help") {
+      print_usage(argv[0]);
+      return 0;
+    } else if (arg == "--dm") {
+      dms.push_back(std::atof(need("--dm").c_str()));
+    } else if (arg == "--dm-range") {
+      if (!parse_dm_range(need("--dm-range"), dms)) {
+        std::cerr << "Invalid --dm-range (expected start:end:step)\n";
+        return 1;
+      }
+    } else if (arg == "--fft-size") {
+      fft_size = std::atoi(need("--fft-size").c_str());
+    } else if (arg == "--harmonics") {
+      harmonics = std::atoi(need("--harmonics").c_str());
+    } else if (arg == "--min-snr") {
+      min_snr = std::atof(need("--min-snr").c_str());
+    } else if (arg == "--top-k") {
+      top_k = std::atoi(need("--top-k").c_str());
+    } else if (arg == "--fmin") {
+      fmin = std::atof(need("--fmin").c_str());
+    } else if (arg == "--fmax") {
+      fmax = std::atof(need("--fmax").c_str());
+    } else if (arg == "--min-segments") {
+      min_segments = std::atoi(need("--min-segments").c_str());
+    } else if (arg == "--out") {
+      out_csv = need("--out");
+    } else if (arg == "--top") {
+      top_show = std::atoi(need("--top").c_str());
+    } else if (arg == "--zap") {
+      const auto v = parse_int_list(need("--zap"));
+      zap_list.insert(zap_list.end(), v.begin(), v.end());
+    } else if (arg == "--no-normalize") {
+      normalize = false;
+    } else if (arg == "--zero-dm") {
+      zero_dm = true;
+    } else if (!arg.empty() && arg[0] != '-') {
+      path = arg;
+    } else {
+      std::cerr << "Unknown option: " << arg << "\n";
+      print_usage(argv[0]);
+      return 1;
+    }
+  }
+
+  if (path.empty()) {
+    print_usage(argv[0]);
+    return 1;
+  }
+  if (dms.empty()) {
+    std::cerr << "Error: specify --dm <value> or --dm-range start:end:step\n";
+    return 1;
+  }
+  if (harmonics < 1 || top_k < 1) {
+    std::cerr << "Error: --harmonics and --top-k must be >= 1\n";
+    return 1;
+  }
+
+  try {
+    auto reader = vl::open_raw_data(path);
+    const vl::RawHeader& h = reader->header();
+    const int nchan = h.nchan;
+    std::vector<double> freqs = h.chan_freqs;
+    if (static_cast<int>(freqs.size()) != nchan) {
+      freqs.resize(static_cast<size_t>(nchan));
+      for (int c = 0; c < nchan; ++c) freqs[static_cast<size_t>(c)] = h.fch1 + c * h.foff;
+    }
+
+    if (fft_size == 0) {
+      size_t target = static_cast<size_t>(h.nsamples);
+      const size_t cap = 1u << 20;
+      if (target > cap) target = cap;
+      fft_size = static_cast<int>(next_pow2(std::max<size_t>(target, 1024)));
+    }
+    if (fft_size < 16 || (fft_size & (fft_size - 1)) != 0) {
+      std::cerr << "Error: --fft-size must be a power of two >= 16\n";
+      return 1;
+    }
+
+    vl::GpuProcessor proc(nchan, freqs, h.tsamp);
+    proc.set_dm_trials(dms);
+
+    const size_t lookahead = proc.lookahead_samples();
+    if (static_cast<size_t>(fft_size) < lookahead + 2) {
+      std::cerr << "Error: --fft-size too small for the maximum DM delay (need >= "
+                << (lookahead + 2) << ")\n";
+      return 1;
+    }
+    const size_t segment = static_cast<size_t>(fft_size);
+    const size_t cap = segment + lookahead;
+
+    vl::PeriodicSearchOptions sopts;
+    sopts.fft_size = fft_size;
+    sopts.fmin_hz = fmin;
+    sopts.fmax_hz = fmax;
+    sopts.min_snr = min_snr;
+    sopts.harmonics = harmonics;
+    sopts.top_k = top_k;
+
+    vl::PreprocessOptions opts = [&] {
+      vl::PreprocessOptions o;
+      o.zap_channels = zap_list;
+      o.normalize = normalize;
+      o.zero_dm = zero_dm;
+      return o;
+    }();
+
+    const double df = 1.0 / (static_cast<double>(fft_size) * h.tsamp);
+    const double nyq = 0.5 / h.tsamp;
+    std::cout << "File        : " << path << "\n";
+    std::cout << "Channels    : " << nchan << ", tsamp = " << std::setprecision(9) << h.tsamp
+              << " s, band " << h.fch_bottom << "-" << h.fch_top << " MHz\n";
+    std::cout << "DM trials   : " << dms.size() << " (" << std::setprecision(4) << dms.front()
+              << " .. " << dms.back() << ")\n";
+    std::cout << "FFT size    : " << fft_size << " (" << std::setprecision(6)
+              << fft_size * h.tsamp << " s/segment, df = " << df << " Hz)\n";
+    std::cout << "Search      : f = " << fmin << " .. " << (fmax > 0 ? fmax : nyq)
+              << " Hz, harmonics = " << harmonics << ", min S/N = " << min_snr
+              << ", top-k = " << top_k << "\n";
+    std::cout << std::flush;
+
+    std::vector<float> buf(cap * static_cast<size_t>(nchan));
+    size_t fill = reader->read(buf.data(), cap);
+    uint64_t global = 0;
+    int seg_index = 0;
+    std::vector<vl::PeriodicCandidate> all_cands;
+    const auto t_begin = std::chrono::steady_clock::now();
+
+    while (fill > lookahead) {
+      const size_t out_len = std::min(segment, fill - lookahead);
+      auto cands = proc.search_segment(buf.data(), out_len + lookahead, global, opts, sopts,
+                                       seg_index);
+      all_cands.insert(all_cands.end(), cands.begin(), cands.end());
+      global += out_len;
+      ++seg_index;
+      const size_t remain = fill - out_len;
+      if (remain > 0) {
+        std::memmove(buf.data(), buf.data() + out_len * static_cast<size_t>(nchan),
+                     remain * static_cast<size_t>(nchan) * sizeof(float));
+      }
+      fill = remain + reader->read(buf.data() + remain * static_cast<size_t>(nchan),
+                                   cap - remain);
+    }
+    const auto t_end = std::chrono::steady_clock::now();
+    const double elapsed = std::chrono::duration<double>(t_end - t_begin).count();
+
+    std::cout << "Processed   : " << global << " samples (" << std::setprecision(6)
+              << global * h.tsamp << " s) in " << seg_index << " segment(s), " << elapsed
+              << " s wall (" << (global * h.tsamp / std::max(elapsed, 1e-9))
+              << " s data/s)\n";
+    std::cout << "Candidates  : " << all_cands.size() << " raw peaks above S/N " << min_snr
+              << "\n";
+
+    // Merge candidates across segments: same DM trial and frequency within
+    // 2 frequency bins (the peak can land in an adjacent bin between segments).
+    std::sort(all_cands.begin(), all_cands.end(),
+              [](const vl::PeriodicCandidate& a, const vl::PeriodicCandidate& b) {
+                return a.snr > b.snr;
+              });
+    const double merge_tol = 2.0 * df;
+    std::vector<MergedCandidate> merged;
+    for (const auto& c : all_cands) {
+      bool found = false;
+      for (auto& m : merged) {
+        if (std::fabs(m.dm - c.dm) <= 1e-6 && std::fabs(m.freq_hz - c.freq_hz) <= merge_tol) {
+          m.snr_sum += c.snr;
+          ++m.segments;
+          if (c.snr > m.snr_max) {
+            m.snr_max = c.snr;
+            m.freq_hz = c.freq_hz;
+            m.period_s = c.period_s;
+          }
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        MergedCandidate m;
+        m.dm = c.dm;
+        m.freq_hz = c.freq_hz;
+        m.period_s = c.period_s;
+        m.snr_max = c.snr;
+        m.snr_sum = c.snr;
+        m.segments = 1;
+        merged.push_back(m);
+      }
+    }
+    merged.erase(std::remove_if(merged.begin(), merged.end(),
+                                [&](const MergedCandidate& m) {
+                                  return m.segments < min_segments;
+                                }),
+                 merged.end());
+    std::sort(merged.begin(), merged.end(), [](const MergedCandidate& a,
+                                               const MergedCandidate& b) {
+      return a.snr_sum > b.snr_sum;
+    });
+
+    std::cout << "Merged      : " << merged.size() << " candidate(s) (min segments = "
+              << min_segments << ")\n";
+    const size_t show = top_show <= 0 ? merged.size()
+                                      : std::min<size_t>(static_cast<size_t>(top_show),
+                                                         merged.size());
+    if (show > 0) {
+      std::cout << "\nTop candidates (sorted by summed S/N):\n";
+      std::cout << std::setw(6) << "#" << std::setw(12) << "DM" << std::setw(16)
+                << "period(ms)" << std::setw(16) << "freq(Hz)" << std::setw(10) << "SNRmax"
+                << std::setw(10) << "SNRsum" << std::setw(10) << "nseg\n";
+      std::cout << std::fixed;
+      for (size_t i = 0; i < show; ++i) {
+        const auto& m = merged[i];
+        std::cout << std::setw(6) << (i + 1) << std::setw(12) << std::setprecision(4) << m.dm
+                  << std::setw(16) << std::setprecision(6) << m.period_s * 1000.0
+                  << std::setw(16) << std::setprecision(6) << m.freq_hz << std::setw(10)
+                  << std::setprecision(2) << m.snr_max << std::setw(10) << std::setprecision(2)
+                  << m.snr_sum << std::setw(10) << m.segments << "\n";
+      }
+    }
+
+    if (!out_csv.empty()) {
+      std::ofstream out(out_csv);
+      if (!out) throw std::runtime_error("cannot open output file: " + out_csv);
+      out << "dm,period_s,freq_hz,snr_max,snr_sum,segments\n";
+      out << std::setprecision(10);
+      for (const auto& m : merged) {
+        out << m.dm << "," << m.period_s << "," << m.freq_hz << "," << m.snr_max << ","
+            << m.snr_sum << "," << m.segments << "\n";
+      }
+      std::cout << "Wrote       : " << merged.size() << " candidates to " << out_csv << "\n";
+    }
+  } catch (const std::exception& e) {
+    std::cerr << "Error: " << e.what() << "\n";
+    return 1;
+  }
+  return 0;
+}
