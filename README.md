@@ -92,10 +92,15 @@ extraction per DM per segment, and merging of peaks across segments.
 ./build/voidsearch <file> --dm-range 0:200:0.5 --cand-out cands.cand
 # Options: --fft-size N (power of 2), --zap, --no-normalize, --zero-dm,
 #          --rfi-clean, --rfi-sigma S, --zap-freq f1,f2 --zaplist file
-#          --min-segments, --acc-max <m/s^2>, --acc-step <m/s^2>
+#          --min-segments, --min-dms, --acc-max <m/s^2>, --acc-step <m/s^2>
+#          --psrcat <psrcat.db> [--psr-period-tol 0.001] [--remove-known]
 ```
 
-Candidate output CSV columns: `dm, acc_mps2, period_s, freq_hz, snr_max, snr_sum, segments`.
+Candidate output CSV columns: `dm, acc_mps2, period_s, freq_hz, snr_max, snr_sum, segments, ndm, known`.
+Peaks detected across adjacent DM trials at the same frequency are clustered into
+one candidate (`ndm` = number of DM trials, `--min-dms` to filter). With
+`--psrcat` the candidate list is matched against known pulsar periods/DMs
+(`PSRJ` + `P0` or `F0`, `DM`; `known` column) and `--remove-known` drops them.
 Harmonically related candidates (f = h*f_lo, h = 2..8, nearby DM, comparable
 S/N) are removed automatically (`--keep-harmonics` to keep all).
 `--cand-out` writes an array of PRESTO `fourierprops` structs (binary `.cand`,
@@ -147,5 +152,5 @@ PRESTO-compatible fold statistics (`data_avg/std`, `profile_avg/std`,
 4. Candidate folding / diagnostics / plotting (done): `voidcand` + `scripts/plot_candidate.py`
 5. Acceleration search (done), auto RFI mask + zaplist (done),
    harmonic dedup + PRESTO `.cand`/`.bestprof` output (done);
-   remaining: cross-DM candidate clustering / known pulsar cross-match,
-   single-pulse search, barycentric correction
+   cross-DM candidate clustering + psrcat known-pulsar matching (done);
+   remaining: single-pulse search, barycentric correction

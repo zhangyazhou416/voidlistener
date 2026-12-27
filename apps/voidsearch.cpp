@@ -34,6 +34,10 @@ void print_usage(const char* prog) {
       << "    --acc-max <m/s^2>               max |acceleration| for binary (Doppler) search (default 0)\n"
       << "    --acc-step <m/s^2>              acceleration trial spacing (default auto)\n"
       << "    --min-segments <N>              only keep candidates seen in >= N segments (default 1)\n"
+      << "    --min-dms <N>                   only keep candidates seen in >= N DM trials (default 1)\n"
+      << "    --psrcat <psrcat.db>            annotate/mark candidates matching known pulsars\n"
+      << "    --psr-period-tol <frac>         known-pulsar period tolerance (default 0.001)\n"
+      << "    --remove-known                  drop candidates matching known pulsars\n"
       << "    --out <file.csv>                write merged candidate list as CSV\n"
       << "    --top <K>                       show top K candidates (default 20)\n"
       << "    --keep-harmonics                keep harmonically related candidates\n"
@@ -101,13 +105,83 @@ size_t next_pow2(size_t x) {
 
 struct MergedCandidate {
   double dm = 0.0;
+  double dm_min = 0.0;
+  double dm_max = 0.0;
   double acc_mps2 = 0.0;
   double freq_hz = 0.0;
   double period_s = 0.0;
   float snr_max = 0.0f;
   double snr_sum = 0.0;
   int segments = 0;
+  int ndm = 1;
+  std::string known;
+
+  void merge_dm(const MergedCandidate& o) {
+    if (o.snr_max > snr_max) {
+      snr_max = o.snr_max;
+      freq_hz = o.freq_hz;
+      period_s = o.period_s;
+      dm = o.dm;
+      acc_mps2 = o.acc_mps2;
+    }
+    snr_sum += o.snr_sum;
+    segments = std::max(segments, o.segments);
+    dm_min = std::min(dm_min, o.dm_min);
+    dm_max = std::max(dm_max, o.dm_max);
+    ndm += o.ndm;
+  }
 };
+
+struct KnownPulsar {
+  std::string name;
+  double p0 = 0.0;   // rotation period [s]
+  double f0 = 0.0;   // rotation frequency [Hz] (used if P0 is absent)
+  double dm = 0.0;
+  bool has_dm = false;
+};
+
+// Minimal psrcat.db parser: blocks separated by lines starting with '@';
+// keys "PSRJ", "P0" and "DM" are extracted.
+std::vector<KnownPulsar> load_psrcat(const std::string& path) {
+  std::vector<KnownPulsar> out;
+  std::ifstream f(path);
+  if (!f) {
+    throw std::runtime_error("cannot open psrcat database: " + path);
+  }
+  KnownPulsar cur;
+  bool have = false;
+  auto flush = [&]() {
+    if (cur.p0 <= 0.0 && cur.f0 > 0.0) cur.p0 = 1.0 / cur.f0;
+    if (have && !cur.name.empty() && cur.p0 > 0.0) out.push_back(cur);
+    cur = KnownPulsar();
+    have = false;
+  };
+  std::string line;
+  while (std::getline(f, line)) {
+    if (!line.empty() && line[0] == '@') {
+      flush();
+      continue;
+    }
+    if (line.empty() || line[0] == '#') continue;
+    std::istringstream iss(line);
+    std::string key, val;
+    if (!(iss >> key >> val)) continue;
+    if (key == "PSRJ") {
+      if (have) flush();
+      cur.name = val;
+      have = true;
+    } else if (key == "P0") {
+      cur.p0 = std::atof(val.c_str());
+    } else if (key == "F0") {
+      cur.f0 = std::atof(val.c_str());
+    } else if (key == "DM") {
+      cur.dm = std::atof(val.c_str());
+      cur.has_dm = true;
+    }
+  }
+  flush();
+  return out;
+}
 
 }  // namespace
 
@@ -128,6 +202,10 @@ int main(int argc, char** argv) {
   double acc_max = 0.0;
   double acc_step = 0.0;
   int min_segments = 1;
+  int min_dms = 1;
+  std::string psrcat_path;
+  double psr_period_tol = 0.001;
+  bool remove_known = false;
   std::string out_csv;
   std::string cand_out;
   bool keep_harmonics = false;
@@ -176,6 +254,14 @@ int main(int argc, char** argv) {
       acc_step = std::atof(need("--acc-step").c_str());
     } else if (arg == "--min-segments") {
       min_segments = std::atoi(need("--min-segments").c_str());
+    } else if (arg == "--min-dms") {
+      min_dms = std::atoi(need("--min-dms").c_str());
+    } else if (arg == "--psrcat") {
+      psrcat_path = need("--psrcat");
+    } else if (arg == "--psr-period-tol") {
+      psr_period_tol = std::atof(need("--psr-period-tol").c_str());
+    } else if (arg == "--remove-known") {
+      remove_known = true;
     } else if (arg == "--out") {
       out_csv = need("--out");
     } else if (arg == "--cand-out") {
@@ -394,24 +480,51 @@ int main(int argc, char** argv) {
       if (!found) {
         MergedCandidate m;
         m.dm = c.dm;
+        m.dm_min = c.dm;
+        m.dm_max = c.dm;
         m.acc_mps2 = c.acc_mps2;
         m.freq_hz = c.freq_hz;
         m.period_s = c.period_s;
         m.snr_max = c.snr;
         m.snr_sum = c.snr;
         m.segments = 1;
+        m.ndm = 1;
         merged.push_back(m);
       }
     }
+
+    // Cluster candidates across adjacent DM trials: same frequency/acceleration
+    // within a few FFT bins -> one candidate detected in multiple DMs.
+    {
+      std::sort(merged.begin(), merged.end(), [](const MergedCandidate& a,
+                                                 const MergedCandidate& b) {
+        return a.snr_max > b.snr_max;
+      });
+      std::vector<MergedCandidate> clustered;
+      for (const auto& m : merged) {
+        bool found = false;
+        for (auto& c : clustered) {
+          const double acc_tol = 1e-3 * std::max(1.0, std::fabs(m.acc_mps2));
+          if (std::fabs(c.acc_mps2 - m.acc_mps2) <= acc_tol &&
+              std::fabs(c.freq_hz - m.freq_hz) <= merge_tol) {
+            c.merge_dm(m);
+            found = true;
+            break;
+          }
+        }
+        if (!found) clustered.push_back(m);
+      }
+      merged.swap(clustered);
+      std::sort(merged.begin(), merged.end(), [](const MergedCandidate& a,
+                                                 const MergedCandidate& b) {
+        return a.snr_max > b.snr_max;
+      });
+    }
     merged.erase(std::remove_if(merged.begin(), merged.end(),
                                 [&](const MergedCandidate& m) {
-                                  return m.segments < min_segments;
+                                  return m.segments < min_segments || m.ndm < min_dms;
                                 }),
                  merged.end());
-    std::sort(merged.begin(), merged.end(), [](const MergedCandidate& a,
-                                               const MergedCandidate& b) {
-      return a.snr_sum > b.snr_sum;
-    });
 
     // Remove candidates that are harmonics (f/h, h=2..8) of another candidate
     // at a nearby DM with comparable significance (PRESTO sifting-style).
@@ -434,8 +547,10 @@ int main(int argc, char** argv) {
         for (size_t j = 0; j < merged.size(); ++j) {
           if (i == j || harmonic[j]) continue;
           if (merged[j].freq_hz <= 0.0 || merged[j].freq_hz >= merged[i].freq_hz) continue;
-          if (std::fabs(merged[j].dm - merged[i].dm) > dm_tol) continue;
-          if (merged[j].snr_sum < 0.25 * merged[i].snr_sum) continue;
+          const double dm_gap = std::max(0.0, std::max(merged[i].dm_min, merged[j].dm_min) -
+                                                  std::min(merged[i].dm_max, merged[j].dm_max));
+          if (dm_gap > dm_tol) continue;
+          if (merged[j].snr_max < 0.25f * merged[i].snr_max) continue;
           const double ratio = merged[i].freq_hz / merged[j].freq_hz;
           const int h = static_cast<int>(std::llround(ratio));
           if (h < 2 || h > 8) continue;
@@ -461,17 +576,46 @@ int main(int argc, char** argv) {
                 << " harmonic candidate(s) (use --keep-harmonics to keep)\n";
     }
 
+    // Annotate candidates with known pulsars (period + DM match).
+    if (!psrcat_path.empty()) {
+      const auto known = load_psrcat(psrcat_path);
+      size_t n_matched = 0;
+      for (auto& m : merged) {
+        for (const auto& k : known) {
+          if (k.p0 <= 0.0) continue;
+          if (std::fabs(m.period_s - k.p0) / k.p0 > psr_period_tol) continue;
+          if (k.has_dm) {
+            const double dm_tol = std::max(0.1 * k.dm, 5.0);
+            if (k.dm < m.dm_min - dm_tol || k.dm > m.dm_max + dm_tol) continue;
+          }
+          m.known = k.name;
+          ++n_matched;
+          break;
+        }
+      }
+      std::cout << "Known PSRs  : loaded " << known.size() << " pulsars, matched "
+                << n_matched << " candidate(s)\n";
+      if (remove_known) {
+        merged.erase(std::remove_if(merged.begin(), merged.end(),
+                                    [](const MergedCandidate& m) {
+                                      return !m.known.empty();
+                                    }),
+                     merged.end());
+      }
+    }
+
     std::cout << "Merged      : " << merged.size() << " candidate(s) (min segments = "
-              << min_segments << ")\n";
+              << min_segments << ", min DMs = " << min_dms << ")\n";
     const size_t show = top_show <= 0 ? merged.size()
                                       : std::min<size_t>(static_cast<size_t>(top_show),
                                                          merged.size());
     if (show > 0) {
-      std::cout << "\nTop candidates (sorted by summed S/N):\n";
+      std::cout << "\nTop candidates (sorted by max S/N):\n";
       std::cout << std::setw(6) << "#" << std::setw(12) << "DM" << std::setw(14)
                 << "acc(m/s2)" << std::setw(16) << "period(ms)" << std::setw(16)
                 << "freq(Hz)" << std::setw(10) << "SNRmax" << std::setw(10) << "SNRsum"
-                << std::setw(10) << "nseg\n";
+                << std::setw(8) << "nseg" << std::setw(7) << "nDM" << std::setw(12)
+                << "known\n";
       std::cout << std::fixed;
       for (size_t i = 0; i < show; ++i) {
         const auto& m = merged[i];
@@ -480,7 +624,8 @@ int main(int argc, char** argv) {
                   << std::setw(16) << std::setprecision(6) << m.period_s * 1000.0
                   << std::setw(16) << std::setprecision(6) << m.freq_hz << std::setw(10)
                   << std::setprecision(2) << m.snr_max << std::setw(10) << std::setprecision(2)
-                  << m.snr_sum << std::setw(10) << m.segments << "\n";
+                  << m.snr_sum << std::setw(8) << m.segments << std::setw(7) << m.ndm
+                  << std::setw(12) << (m.known.empty() ? "-" : m.known) << "\n";
       }
     }
 
@@ -540,11 +685,12 @@ int main(int argc, char** argv) {
     if (!out_csv.empty()) {
       std::ofstream out(out_csv);
       if (!out) throw std::runtime_error("cannot open output file: " + out_csv);
-      out << "dm,acc_mps2,period_s,freq_hz,snr_max,snr_sum,segments\n";
+      out << "dm,acc_mps2,period_s,freq_hz,snr_max,snr_sum,segments,ndm,known\n";
       out << std::setprecision(10);
       for (const auto& m : merged) {
         out << m.dm << "," << m.acc_mps2 << "," << m.period_s << "," << m.freq_hz << ","
-            << m.snr_max << "," << m.snr_sum << "," << m.segments << "\n";
+            << m.snr_max << "," << m.snr_sum << "," << m.segments << "," << m.ndm << ","
+            << m.known << "\n";
       }
       std::cout << "Wrote       : " << merged.size() << " candidates to " << out_csv << "\n";
     }
