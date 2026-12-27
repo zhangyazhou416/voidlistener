@@ -157,6 +157,17 @@ DM/time clustering of events.
 
 CSV columns: `time_s, dm, snr, width_samples, ndm`.
 
+### scripts/plot_spd.py — single-pulse diagnostic plot
+
+```bash
+python3 scripts/plot_spd.py events.csv events.png [--select 1] [--dpi 120]
+```
+
+Panels: S/N vs Time (stems + markers, selected event marked), DM vs Time scatter
+(marker size/colour scale with S/N, top events numbered, selected event
+circled), S/N vs DM scatter, selected-event parameter box and an events-per-DM-
+trial histogram.
+
 ## Roadmap
 
 1. Readers (done): `.fil` + PSRFITS search mode; PRESTO-style header dump
@@ -167,5 +178,6 @@ CSV columns: `time_s, dm, snr, width_samples, ndm`.
 5. Acceleration search (done), auto RFI mask + zaplist (done),
    harmonic dedup + PRESTO `.cand`/`.bestprof` output (done);
    cross-DM candidate clustering + psrcat known-pulsar matching (done);
-   single-pulse search (done): `voidsp`;
-   remaining: barycentric correction, single-pulse plotting (SPD)
+   single-pulse search (done): `voidsp`; single-pulse diagnostic plot
+   (done): `scripts/plot_spd.py`;
+   remaining: barycentric correction
