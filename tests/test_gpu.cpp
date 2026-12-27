@@ -259,6 +259,65 @@ int main() {
     }
   }
 
+  // Acceleration (Doppler) search: sinusoid at ~1000 Hz accelerated at
+  // 8000 m/s^2, dispersed at DM = 10.
+  {
+    constexpr double kPi = 3.14159265358979323846;
+    constexpr double kC = 299792458.0;
+    const int k0 = 13111;  // not divisible by 2/3/4
+    const double df = 1.0 / (static_cast<double>(fft_size) * tsamp);
+    const double f0 = k0 * df;
+    const double a_true = 8000.0;
+    const double amp = 0.02;
+    std::mt19937_64 rng3(4242);
+    std::normal_distribution<float> noise3(0.0f, 1.0f);
+    std::vector<float> adata(nsamples * static_cast<size_t>(nchan));
+    for (size_t s = 0; s < nsamples; ++s) {
+      for (int c = 0; c < nchan; ++c) {
+        const double delay =
+            vl::dispersion_delay_seconds(dm_true, freqs[static_cast<size_t>(c)], fref);
+        const double te = static_cast<double>(s) * tsamp - delay;
+        const double ph = 2.0 * kPi * f0 * (te + 0.5 * (a_true / kC) * te * te);
+        adata[s * nchan + c] = noise3(rng3) + static_cast<float>(amp * std::sin(ph));
+      }
+    }
+
+    vl::GpuProcessor ap(nchan, freqs, tsamp);
+    ap.set_dm_trials(dms);
+    vl::PeriodicSearchOptions aso;
+    aso.fft_size = fft_size;
+    aso.fmin_hz = 900.0;
+    aso.fmax_hz = 1200.0;
+    aso.min_snr = 5.0;
+    aso.harmonics = 4;
+    aso.top_k = 2;
+    aso.acc_max_mps2 = a_true;
+    aso.acc_step_mps2 = 0.0;
+    vl::PreprocessOptions ao;
+    ao.zap_channels = {0};
+    const auto acands = ap.search_segment(adata.data(), nsamples, 0, ao, aso, 0);
+    const double T = static_cast<double>(fft_size) * tsamp;
+    const double acc_step = kC / (aso.fmax_hz * T * T);
+    float best_snr = -1.0f;
+    double best_freq = 0.0, best_dm = -1.0, best_acc = 0.0;
+    for (const auto& c : acands) {
+      if (c.snr > best_snr) {
+        best_snr = c.snr;
+        best_freq = c.freq_hz;
+        best_dm = c.dm;
+        best_acc = c.acc_mps2;
+      }
+    }
+    std::cout << "Acceleration search: candidates=" << acands.size() << " best dm=" << best_dm
+              << " f=" << best_freq << " (true " << f0 << ") acc=" << best_acc
+              << " (true " << a_true << ", step " << acc_step << ") snr=" << best_snr << "\n";
+    CHECK(!acands.empty());
+    CHECK(best_dm == dm_true);
+    CHECK(std::fabs(best_freq - f0) <= 2.0 * df);
+    CHECK(std::fabs(best_acc - a_true) <= acc_step + 1.0);
+    CHECK(best_snr > 8.0f);
+  }
+
   if (g_failures) {
     std::cerr << g_failures << " check(s) failed\n";
     return 1;

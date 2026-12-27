@@ -85,10 +85,17 @@ extraction per DM per segment, and merging of peaks across segments.
 ```bash
 ./build/voidsearch <file> --dm-range 0:200:0.5 --fmin 0.05 --fmax 2000 \
     --harmonics 4 --min-snr 6 --top-k 3 --out cands.csv --top 20
-# Options: --fft-size N (power of 2), --zap, --no-normalize, --zero-dm, --min-segments
+# Binary (Doppler) acceleration search:
+./build/voidsearch <file> --dm-range 0:200:0.5 --fmax 2000 --acc-max 100
+# Options: --fft-size N (power of 2), --zap, --no-normalize, --zero-dm,
+#          --min-segments, --acc-max <m/s^2>, --acc-step <m/s^2>
 ```
 
-Candidate output CSV columns: `dm, period_s, freq_hz, snr_max, snr_sum, segments`.
+Candidate output CSV columns: `dm, acc_mps2, period_s, freq_hz, snr_max, snr_sum, segments`.
+With `--acc-max`, each DM trial is searched over a symmetric grid of
+line-of-sight accelerations using time-domain Doppler resampling before the
+FFT (trial spacing chosen so the phase drift at `--fmax` stays below ~1/4 turn
+per segment; override with `--acc-step`).
 Note: dispersion-acceleration (binary) search and harmonic-relation dedup are not
 implemented yet; undispersed periodic RFI (visible at all DM trials) can be
 suppressed with `--zero-dm` or channel zapping.
@@ -123,5 +130,6 @@ PRESTO-compatible fold statistics (`data_avg/std`, `profile_avg/std`,
 1. Readers (done): `.fil` + PSRFITS search mode; PRESTO-style header dump
 2. GPU preprocessing + dedispersion (done): `voidprep`
 3. GPU FFT periodic search + harmonic summing + peak finder (done): `voidsearch`
+   (with optional Doppler acceleration search)
 4. Candidate folding / diagnostics / plotting (done): `voidcand` + `scripts/plot_candidate.py`
 5. Acceleration search, better RFI cleaning, harmonic dedup, PRESTO `.cand` output

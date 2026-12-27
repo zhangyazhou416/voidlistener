@@ -31,6 +31,8 @@ void print_usage(const char* prog) {
       << "    --top-k <K>                     peaks kept per DM per segment (default 3)\n"
       << "    --fmin <Hz>                     minimum search frequency (default 0.05)\n"
       << "    --fmax <Hz>                     maximum search frequency (default Nyquist)\n"
+      << "    --acc-max <m/s^2>               max |acceleration| for binary (Doppler) search (default 0)\n"
+      << "    --acc-step <m/s^2>              acceleration trial spacing (default auto)\n"
       << "    --min-segments <N>              only keep candidates seen in >= N segments (default 1)\n"
       << "    --out <file.csv>                write merged candidate list as CSV\n"
       << "    --top <K>                       show top K candidates (default 20)\n"
@@ -93,6 +95,7 @@ size_t next_pow2(size_t x) {
 
 struct MergedCandidate {
   double dm = 0.0;
+  double acc_mps2 = 0.0;
   double freq_hz = 0.0;
   double period_s = 0.0;
   float snr_max = 0.0f;
@@ -116,6 +119,8 @@ int main(int argc, char** argv) {
   int top_k = 3;
   double fmin = 0.05;
   double fmax = 0.0;
+  double acc_max = 0.0;
+  double acc_step = 0.0;
   int min_segments = 1;
   std::string out_csv;
   int top_show = 20;
@@ -154,6 +159,10 @@ int main(int argc, char** argv) {
       fmin = std::atof(need("--fmin").c_str());
     } else if (arg == "--fmax") {
       fmax = std::atof(need("--fmax").c_str());
+    } else if (arg == "--acc-max") {
+      acc_max = std::atof(need("--acc-max").c_str());
+    } else if (arg == "--acc-step") {
+      acc_step = std::atof(need("--acc-step").c_str());
     } else if (arg == "--min-segments") {
       min_segments = std::atoi(need("--min-segments").c_str());
     } else if (arg == "--out") {
@@ -229,6 +238,8 @@ int main(int argc, char** argv) {
     sopts.min_snr = min_snr;
     sopts.harmonics = harmonics;
     sopts.top_k = top_k;
+    sopts.acc_max_mps2 = acc_max;
+    sopts.acc_step_mps2 = acc_step;
 
     vl::PreprocessOptions opts = [&] {
       vl::PreprocessOptions o;
@@ -250,6 +261,14 @@ int main(int argc, char** argv) {
     std::cout << "Search      : f = " << fmin << " .. " << (fmax > 0 ? fmax : nyq)
               << " Hz, harmonics = " << harmonics << ", min S/N = " << min_snr
               << ", top-k = " << top_k << "\n";
+    if (acc_max > 0.0) {
+      const double Tseg = static_cast<double>(fft_size) * h.tsamp;
+      const double f_hi = fmax > 0.0 ? fmax : nyq;
+      const double step = acc_step > 0.0 ? acc_step : 299792458.0 / (f_hi * Tseg * Tseg);
+      const int ntr = 2 * static_cast<int>(std::floor(acc_max / step + 1e-12)) + 1;
+      std::cout << "Acceleration: +-" << acc_max << " m/s^2, step " << step << " (" << ntr
+                << " trials per DM)\n";
+    }
     std::cout << std::flush;
 
     std::vector<float> buf(cap * static_cast<size_t>(nchan));
@@ -295,7 +314,9 @@ int main(int argc, char** argv) {
     for (const auto& c : all_cands) {
       bool found = false;
       for (auto& m : merged) {
-        if (std::fabs(m.dm - c.dm) <= 1e-6 && std::fabs(m.freq_hz - c.freq_hz) <= merge_tol) {
+        if (std::fabs(m.dm - c.dm) <= 1e-6 &&
+            std::fabs(m.acc_mps2 - c.acc_mps2) <= 1e-3 * std::max(1.0, std::fabs(c.acc_mps2)) &&
+            std::fabs(m.freq_hz - c.freq_hz) <= merge_tol) {
           m.snr_sum += c.snr;
           ++m.segments;
           if (c.snr > m.snr_max) {
@@ -310,6 +331,7 @@ int main(int argc, char** argv) {
       if (!found) {
         MergedCandidate m;
         m.dm = c.dm;
+        m.acc_mps2 = c.acc_mps2;
         m.freq_hz = c.freq_hz;
         m.period_s = c.period_s;
         m.snr_max = c.snr;
@@ -335,13 +357,15 @@ int main(int argc, char** argv) {
                                                          merged.size());
     if (show > 0) {
       std::cout << "\nTop candidates (sorted by summed S/N):\n";
-      std::cout << std::setw(6) << "#" << std::setw(12) << "DM" << std::setw(16)
-                << "period(ms)" << std::setw(16) << "freq(Hz)" << std::setw(10) << "SNRmax"
-                << std::setw(10) << "SNRsum" << std::setw(10) << "nseg\n";
+      std::cout << std::setw(6) << "#" << std::setw(12) << "DM" << std::setw(14)
+                << "acc(m/s2)" << std::setw(16) << "period(ms)" << std::setw(16)
+                << "freq(Hz)" << std::setw(10) << "SNRmax" << std::setw(10) << "SNRsum"
+                << std::setw(10) << "nseg\n";
       std::cout << std::fixed;
       for (size_t i = 0; i < show; ++i) {
         const auto& m = merged[i];
         std::cout << std::setw(6) << (i + 1) << std::setw(12) << std::setprecision(4) << m.dm
+                  << std::setw(14) << std::setprecision(4) << m.acc_mps2
                   << std::setw(16) << std::setprecision(6) << m.period_s * 1000.0
                   << std::setw(16) << std::setprecision(6) << m.freq_hz << std::setw(10)
                   << std::setprecision(2) << m.snr_max << std::setw(10) << std::setprecision(2)
@@ -352,11 +376,11 @@ int main(int argc, char** argv) {
     if (!out_csv.empty()) {
       std::ofstream out(out_csv);
       if (!out) throw std::runtime_error("cannot open output file: " + out_csv);
-      out << "dm,period_s,freq_hz,snr_max,snr_sum,segments\n";
+      out << "dm,acc_mps2,period_s,freq_hz,snr_max,snr_sum,segments\n";
       out << std::setprecision(10);
       for (const auto& m : merged) {
-        out << m.dm << "," << m.period_s << "," << m.freq_hz << "," << m.snr_max << ","
-            << m.snr_sum << "," << m.segments << "\n";
+        out << m.dm << "," << m.acc_mps2 << "," << m.period_s << "," << m.freq_hz << ","
+            << m.snr_max << "," << m.snr_sum << "," << m.segments << "\n";
       }
       std::cout << "Wrote       : " << merged.size() << " candidates to " << out_csv << "\n";
     }

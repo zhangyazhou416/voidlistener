@@ -28,12 +28,15 @@ struct PeriodicSearchOptions {
   int harmonics = 4;     // harmonic summing order (1 = fundamental only)
   int top_k = 3;         // peaks kept per DM trial per segment
   int fft_size = 0;      // power of two; must be >= valid samples of the segment
+  double acc_max_mps2 = 0.0;   // max |line-of-sight acceleration| to search [m/s^2]
+  double acc_step_mps2 = 0.0;  // acceleration trial spacing (0 = auto)
 };
 
 struct PeriodicCandidate {
   double dm = 0.0;
   double freq_hz = 0.0;
   double period_s = 0.0;
+  double acc_mps2 = 0.0;
   float snr = 0.0f;
   int segment = 0;
 };

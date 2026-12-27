@@ -419,6 +419,38 @@ __global__ void fold_grid_kernel(const float* __restrict__ ts, int n_ts, double 
   }
 }
 
+// Time-domain acceleration resampling (Doppler correction): output sample s
+// reads input at t satisfying t + 0.5*(acc/c)*t^2 = s*tsamp, with linear
+// interpolation. Works on batched [batch][len] series.
+__global__ void resample_accel_kernel(const float* __restrict__ in,
+                                      float* __restrict__ out, int len, double tsamp,
+                                      double acc_over_c, int batch) {
+  const int row = blockIdx.y;
+  const int s = blockIdx.x * blockDim.x + threadIdx.x;
+  if (row >= batch || s >= len) return;
+  const float* src = in + static_cast<size_t>(row) * len;
+  float* dst = out + static_cast<size_t>(row) * len;
+  if (acc_over_c == 0.0) {
+    dst[s] = src[s];
+    return;
+  }
+  const double t_s = static_cast<double>(s) * tsamp;
+  const double disc = 1.0 + 2.0 * acc_over_c * t_s;
+  if (disc <= 0.0) {
+    dst[s] = 0.0f;
+    return;
+  }
+  const double t = 2.0 * t_s / (1.0 + sqrt(disc));
+  double idx = t / tsamp;
+  if (idx < 0.0) idx = 0.0;
+  if (idx > static_cast<double>(len - 1)) idx = static_cast<double>(len - 1);
+  const int i0 = static_cast<int>(idx);
+  const float frac = static_cast<float>(idx - i0);
+  const float v0 = src[i0];
+  const float v1 = (i0 + 1 < len) ? src[i0 + 1] : v0;
+  dst[s] = v0 + frac * (v1 - v0);
+}
+
 // Suppress a peak neighborhood in the S/N spectrum (in place).
 __global__ void mask_peaks_kernel(float* __restrict__ snr, int nfreq,
                                   const int* __restrict__ peak_idx, int slot, int top_k,
@@ -481,6 +513,7 @@ struct GpuProcessor::Impl {
 
   // periodic search workspace
   DeviceBuffer<float> d_sdedisp;     // [batch][fft_size]
+  DeviceBuffer<float> d_resampled;   // [batch][fft_size] (acceleration search)
   DeviceBuffer<cufftComplex> d_fc;   // [batch][nfreq]
   DeviceBuffer<float> d_power;       // [batch][nfreq]
   DeviceBuffer<float> d_pn;          // [batch][nfreq]
@@ -776,6 +809,19 @@ std::vector<PeriodicCandidate> GpuProcessor::search_segment(
   kmax = std::min(nfreq - 1, kmax);
   if (kmax < kmin) return out;
 
+  // Acceleration trial grid: Doppler resampling marks t -> t + 0.5*(a/c)*t^2.
+  // Trial spacing keeps the phase drift at fmax below ~1/4 turn over the FFT.
+  std::vector<double> acc_trials;
+  if (sopts.acc_max_mps2 > 0.0) {
+    const double T = static_cast<double>(fft_size) * im.tsamp;
+    double step = sopts.acc_step_mps2;
+    if (!(step > 0.0)) step = 299792458.0 / (fmax_hz * T * T);
+    const int n = static_cast<int>(std::floor(sopts.acc_max_mps2 / step + 1e-12));
+    for (int i = -n; i <= n; ++i) acc_trials.push_back(static_cast<double>(i) * step);
+  } else {
+    acc_trials.push_back(0.0);
+  }
+
   const size_t ndm = im.dms.size();
   const size_t per_dm = static_cast<size_t>(fft_size) * sizeof(float) +
                         static_cast<size_t>(nfreq) * sizeof(cufftComplex) +
@@ -814,6 +860,7 @@ std::vector<PeriodicCandidate> GpuProcessor::search_segment(
   }
 
   im.d_sdedisp.ensure(static_cast<size_t>(batch) * fft_size);
+  im.d_resampled.ensure(static_cast<size_t>(batch) * fft_size);
   im.d_fc.ensure(static_cast<size_t>(batch) * nfreq);
   im.d_power.ensure(static_cast<size_t>(batch) * nfreq);
   im.d_pn.ensure(static_cast<size_t>(batch) * nfreq);
@@ -841,63 +888,81 @@ std::vector<PeriodicCandidate> GpuProcessor::search_segment(
       check_cuda(cudaGetLastError(), "dedisperse_kernel(search)");
     }
 
-    {
-      const cufftResult st = cufftExecR2C(
-          im.fft_plan, reinterpret_cast<cufftReal*>(im.d_sdedisp.ptr), im.d_fc.ptr);
-      if (st != CUFFT_SUCCESS) {
-        throw std::runtime_error("cufftExecR2C failed with code " + std::to_string(st));
-      }
-    }
-
     const size_t total_bins = static_cast<size_t>(batch) * nfreq;
     const unsigned bin_blocks = static_cast<unsigned>((total_bins + 255) / 256);
-    power_spectrum_kernel<<<bin_blocks, 256>>>(im.d_fc.ptr, im.d_power.ptr, nfreq, batch);
-    {
-      dim3 grid(static_cast<unsigned>(nblocks), static_cast<unsigned>(batch));
-      block_mean_kernel<<<grid, 256>>>(im.d_power.ptr, nfreq, nblocks, block_len,
-                                       im.d_blkmeans.ptr);
-    }
-    normalize_spectrum_kernel<<<bin_blocks, 256>>>(im.d_power.ptr, im.d_blkmeans.ptr,
-                                                   im.d_pn.ptr, nfreq, nblocks, block_len,
-                                                   batch);
-    {
-      const int nk = kmax - kmin + 1;
-      dim3 grid(static_cast<unsigned>((nk + 255) / 256), static_cast<unsigned>(batch));
-      harmonic_snr_kernel<<<grid, 256>>>(im.d_pn.ptr, im.d_snr.ptr, nfreq, batch,
-                                         sopts.harmonics, kmin, kmax);
-    }
-    check_cuda(cudaGetLastError(), "search spectrum kernels");
-
-    for (int it = 0; it < sopts.top_k; ++it) {
-      reduce_max_row_kernel<<<batch, 256>>>(im.d_snr.ptr, nfreq, kmin, kmax, it, sopts.top_k,
-                                            im.d_peak_val.ptr, im.d_peak_idx.ptr);
-      check_cuda(cudaGetLastError(), "reduce_max_row_kernel");
-      mask_peaks_kernel<<<batch, 256>>>(im.d_snr.ptr, nfreq, im.d_peak_idx.ptr, it,
-                                        sopts.top_k, half_width, kmin, kmax);
-      check_cuda(cudaGetLastError(), "mask_peaks_kernel");
-    }
-
     std::vector<float> host_val(static_cast<size_t>(batch) * sopts.top_k);
     std::vector<int> host_idx(static_cast<size_t>(batch) * sopts.top_k);
-    check_cuda(cudaMemcpy(host_val.data(), im.d_peak_val.ptr,
-                          host_val.size() * sizeof(float), cudaMemcpyDeviceToHost),
-               "download peak values");
-    check_cuda(cudaMemcpy(host_idx.data(), im.d_peak_idx.ptr, host_idx.size() * sizeof(int),
-                          cudaMemcpyDeviceToHost),
-               "download peak indices");
 
-    for (int r = 0; r < real; ++r) {
-      const double dm = im.dms[start + static_cast<size_t>(r)];
+    for (double acc : acc_trials) {
+      const float* fft_in = im.d_sdedisp.ptr;
+      if (acc != 0.0) {
+        const double k = acc / 299792458.0;
+        dim3 block(256);
+        dim3 grid(static_cast<unsigned>((fft_size + 255) / 256),
+                  static_cast<unsigned>(batch));
+        resample_accel_kernel<<<grid, block>>>(im.d_sdedisp.ptr, im.d_resampled.ptr, fft_size,
+                                               im.tsamp, k, batch);
+        check_cuda(cudaGetLastError(), "resample_accel_kernel");
+        fft_in = im.d_resampled.ptr;
+      }
+
+      {
+        const cufftResult st = cufftExecR2C(im.fft_plan, reinterpret_cast<cufftReal*>(
+                                                             const_cast<float*>(fft_in)),
+                                           im.d_fc.ptr);
+        if (st != CUFFT_SUCCESS) {
+          throw std::runtime_error("cufftExecR2C failed with code " + std::to_string(st));
+        }
+      }
+
+      power_spectrum_kernel<<<bin_blocks, 256>>>(im.d_fc.ptr, im.d_power.ptr, nfreq, batch);
+      {
+        dim3 grid(static_cast<unsigned>(nblocks), static_cast<unsigned>(batch));
+        block_mean_kernel<<<grid, 256>>>(im.d_power.ptr, nfreq, nblocks, block_len,
+                                         im.d_blkmeans.ptr);
+      }
+      normalize_spectrum_kernel<<<bin_blocks, 256>>>(im.d_power.ptr, im.d_blkmeans.ptr,
+                                                     im.d_pn.ptr, nfreq, nblocks, block_len,
+                                                     batch);
+      {
+        const int nk = kmax - kmin + 1;
+        dim3 grid(static_cast<unsigned>((nk + 255) / 256), static_cast<unsigned>(batch));
+        harmonic_snr_kernel<<<grid, 256>>>(im.d_pn.ptr, im.d_snr.ptr, nfreq, batch,
+                                           sopts.harmonics, kmin, kmax);
+      }
+      check_cuda(cudaGetLastError(), "search spectrum kernels");
+
       for (int it = 0; it < sopts.top_k; ++it) {
-        const size_t pos = static_cast<size_t>(r) * sopts.top_k + it;
-        if (host_val[pos] >= sopts.min_snr) {
-          PeriodicCandidate c;
-          c.dm = dm;
-          c.freq_hz = static_cast<double>(host_idx[pos]) * df;
-          c.period_s = c.freq_hz > 0.0 ? 1.0 / c.freq_hz : 0.0;
-          c.snr = host_val[pos];
-          c.segment = segment_index;
-          out.push_back(c);
+        reduce_max_row_kernel<<<batch, 256>>>(im.d_snr.ptr, nfreq, kmin, kmax, it,
+                                              sopts.top_k, im.d_peak_val.ptr,
+                                              im.d_peak_idx.ptr);
+        check_cuda(cudaGetLastError(), "reduce_max_row_kernel");
+        mask_peaks_kernel<<<batch, 256>>>(im.d_snr.ptr, nfreq, im.d_peak_idx.ptr, it,
+                                          sopts.top_k, half_width, kmin, kmax);
+        check_cuda(cudaGetLastError(), "mask_peaks_kernel");
+      }
+
+      check_cuda(cudaMemcpy(host_val.data(), im.d_peak_val.ptr,
+                            host_val.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                 "download peak values");
+      check_cuda(cudaMemcpy(host_idx.data(), im.d_peak_idx.ptr,
+                            host_idx.size() * sizeof(int), cudaMemcpyDeviceToHost),
+                 "download peak indices");
+
+      for (int r = 0; r < real; ++r) {
+        const double dm = im.dms[start + static_cast<size_t>(r)];
+        for (int it = 0; it < sopts.top_k; ++it) {
+          const size_t pos = static_cast<size_t>(r) * sopts.top_k + it;
+          if (host_val[pos] >= sopts.min_snr) {
+            PeriodicCandidate c;
+            c.dm = dm;
+            c.freq_hz = static_cast<double>(host_idx[pos]) * df;
+            c.period_s = c.freq_hz > 0.0 ? 1.0 / c.freq_hz : 0.0;
+            c.acc_mps2 = acc;
+            c.snr = host_val[pos];
+            c.segment = segment_index;
+            out.push_back(c);
+          }
         }
       }
     }
