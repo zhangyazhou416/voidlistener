@@ -144,7 +144,7 @@ profile accumulation.
 <details>
 <summary>Options</summary>
 
-`--zap 0,5,10:20`  `--no-normalize`  `--zero-dm`  `--rfi-clean`  `--rfi-sigma S`  `--segment N`  `--profile-out p.csv`
+`--zap 0,5,10:20`  `--mask rfi_report.json`  `--no-normalize`  `--zero-dm`  `--rfi-clean`  `--rfi-sigma S`  `--segment N`  `--profile-out p.csv`
 
 </details>
 
@@ -172,7 +172,8 @@ psrcat known-pulsar matching.
 ./build/voidsearch <file> ... --psrcat $HOME/Pulsar/psrcat/psrcat.db [--remove-known]
 ```
 
-- **CSV columns**: `dm, acc_mps2, period_s, freq_hz, snr_max, snr_sum, segments, ndm, known`
+- **CSV columns**: `dm, dm_err, dm_min, dm_max, acc_mps2, period_s, freq_hz, snr_max, snr_sum, segments, ndm, known`
+- **DM estimate**: `dm` is the S/N-weighted mean over contributing DM trials, `dm_err` the weighted std (large when the DM curve is flat), `dm_min`–`dm_max` the detected DM range
 - **Cross-DM clustering**: same frequency (±2 df) and acceleration → merged (`ndm` = contributing DM trials, `--min-dms` filter)
 - **Harmonic dedup**: `f = h·f_lo` (h=2..8, nearby DM range, S/N ≥ 25% of fundamental) removed (`--keep-harmonics` keeps all)
 - **Acceleration search**: resample `t + ½(a/c)t²` before FFT; trial spacing `c/(fmax·T²)`; trial count bounded by `--acc-max`
@@ -181,7 +182,7 @@ psrcat known-pulsar matching.
 <details>
 <summary>Options</summary>
 
-`--fft-size N` (power of 2)  `--zap`  `--no-normalize`  `--zero-dm`  `--rfi-clean`  `--rfi-sigma S`
+`--fft-size N` (power of 2)  `--zap`  `--mask rfi_report.json`  `--no-normalize`  `--zero-dm`  `--rfi-clean`  `--rfi-sigma S`
 `--zap-freq f1,f2`  `--zaplist file`  `--min-segments`  `--min-dms`  `--keep-harmonics`
 `--acc-max <m/s²>`  `--acc-step <m/s²>`  `--psr-period-tol <frac>`  `--out csv`  `--cand-out file`  `--top K`
 
@@ -228,7 +229,7 @@ python3 scripts/plot_candidate.py candidate.json candidate.png
 <details>
 <summary>Options</summary>
 
-`--dm-range a:b:s`  `--no-pd-search`  `--rfi-clean`  `--rfi-sigma S`  `--zap`  `--no-normalize`
+`--dm-range a:b:s`  `--no-pd-search`  `--rfi-clean`  `--rfi-sigma S`  `--mask rfi_report.json`  `--zap`  `--no-normalize`
 `--zero-dm`  `--segment N`  `--bary`  `--ra/--dec`  `--site-lat/--site-lon/--site-height`
 
 </details>
@@ -250,7 +251,7 @@ DM/time clustering.
 <details>
 <summary>Options</summary>
 
-`--min-dms`  `--rfi-clean`  `--rfi-sigma`  `--zap`  `--no-normalize`  `--zero-dm`  `--segment`
+`--min-dms`  `--rfi-clean`  `--rfi-sigma`  `--mask rfi_report.json`  `--zap`  `--no-normalize`  `--zero-dm`  `--segment`
 
 </details>
 
@@ -264,6 +265,17 @@ per-channel, per-time-block RMS and mask matrices (JSON) for plotting.
 ./build/voidrfi <file> --out rfi_report [--rfi-sigma 5] [--zap 0,5] \
     [--segment N] [--max-blocks 1500]
 python3 scripts/plot_rfi.py rfi_report.json rfi_report.png
+```
+
+The generated `rfi_report.json` can be applied by every processing tool via
+`--mask` (zeros masked channels / channel-time blocks of the input before
+preprocessing; can be combined with `--rfi-clean`):
+
+```bash
+./build/voidsearch <file> ... --mask rfi_report.json
+./build/voidprep   <file> ... --mask rfi_report.json
+./build/voidcand   <file> ... --mask rfi_report.json
+./build/voidsp     <file> ... --mask rfi_report.json
 ```
 
 <a id="plotting"></a>

@@ -65,6 +65,7 @@ add_library(voidlistener_core STATIC
   src/io/sigproc_reader.cpp
   src/io/fits_reader.cpp
   src/core/barycentric.cpp
+  src/core/rfi_mask.cpp
 )
 target_include_directories(voidlistener_core
   PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include

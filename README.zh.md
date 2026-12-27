@@ -137,7 +137,7 @@ bits / bytes & samples per spectrum / zero offset / 文件头字节数 / PSRFITS
 <details>
 <summary>选项</summary>
 
-`--zap 0,5,10:20`　`--no-normalize`　`--zero-dm`　`--rfi-clean`　`--rfi-sigma S`　`--segment N`　`--profile-out p.csv`
+`--zap 0,5,10:20`　`--mask rfi_report.json`　`--no-normalize`　`--zero-dm`　`--rfi-clean`　`--rfi-sigma S`　`--segment N`　`--profile-out p.csv`
 
 </details>
 
@@ -163,7 +163,8 @@ bits / bytes & samples per spectrum / zero offset / 文件头字节数 / PSRFITS
 ./build/voidsearch <file> ... --psrcat $HOME/Pulsar/psrcat/psrcat.db [--remove-known]
 ```
 
-- **CSV 列**：`dm, acc_mps2, period_s, freq_hz, snr_max, snr_sum, segments, ndm, known`
+- **CSV 列**：`dm, dm_err, dm_min, dm_max, acc_mps2, period_s, freq_hz, snr_max, snr_sum, segments, ndm, known`
+- **DM 估计**：`dm` 为跨 DM trial 的 S/N 加权平均，`dm_err` 为加权标准差（DM 曲线平缓时较大），`dm_min`–`dm_max` 为探测到的 DM 范围
 - **跨 DM 聚类**：同频率（±2 df）且加速度一致 → 合并，`ndm` 为命中 DM 数（`--min-dms` 过滤）
 - **谐波去重**：`f = h·f_lo`（h=2..8、DM 范围邻近、S/N ≥ 25% 基频）自动移除（`--keep-harmonics` 保留）
 - **加速度搜索**：`t + ½(a/c)t²` 重采样后 FFT；trial 间距 `c/(fmax·T²)`，trial 数受 `--acc-max` 限制
@@ -172,7 +173,7 @@ bits / bytes & samples per spectrum / zero offset / 文件头字节数 / PSRFITS
 <details>
 <summary>选项</summary>
 
-`--fft-size N`（2 的幂）　`--zap`　`--no-normalize`　`--zero-dm`　`--rfi-clean`　`--rfi-sigma S`
+`--fft-size N`（2 的幂）　`--zap`　`--mask rfi_report.json`　`--no-normalize`　`--zero-dm`　`--rfi-clean`　`--rfi-sigma S`
 `--zap-freq f1,f2`　`--zaplist file`　`--min-segments`　`--min-dms`　`--keep-harmonics`
 `--acc-max <m/s²>`　`--acc-step <m/s²>`　`--psr-period-tol <frac>`　`--out csv`　`--cand-out file`　`--top K`
 
@@ -218,7 +219,7 @@ python3 scripts/plot_candidate.py candidate.json candidate.png
 <details>
 <summary>选项</summary>
 
-`--dm-range a:b:s`　`--no-pd-search`　`--rfi-clean`　`--rfi-sigma S`　`--zap`　`--no-normalize`
+`--dm-range a:b:s`　`--no-pd-search`　`--rfi-clean`　`--rfi-sigma S`　`--mask rfi_report.json`　`--zap`　`--no-normalize`
 `--zero-dm`　`--segment N`　`--bary`　`--ra/--dec`　`--site-lat/--site-lon/--site-height`
 
 </details>
@@ -239,7 +240,7 @@ python3 scripts/plot_candidate.py candidate.json candidate.png
 <details>
 <summary>选项</summary>
 
-`--min-dms`　`--rfi-clean`　`--rfi-sigma`　`--zap`　`--no-normalize`　`--zero-dm`　`--segment`
+`--min-dms`　`--rfi-clean`　`--rfi-sigma`　`--mask rfi_report.json`　`--zap`　`--no-normalize`　`--zero-dm`　`--segment`
 
 </details>
 
@@ -253,6 +254,16 @@ python3 scripts/plot_candidate.py candidate.json candidate.png
 ./build/voidrfi <file> --out rfi_report [--rfi-sigma 5] [--zap 0,5] \
     [--segment N] [--max-blocks 1500]
 python3 scripts/plot_rfi.py rfi_report.json rfi_report.png
+```
+
+生成的 `rfi_report.json` 可直接用于所有处理工具的 `--mask` 选项（先按报告的坏通道
+与通道-时间块掩码将输入样本置零，再做后续处理；可与 `--rfi-clean` 叠加使用）：
+
+```bash
+./build/voidsearch <file> ... --mask rfi_report.json
+./build/voidprep   <file> ... --mask rfi_report.json
+./build/voidcand   <file> ... --mask rfi_report.json
+./build/voidsp     <file> ... --mask rfi_report.json
 ```
 
 <a id="plotting"></a>

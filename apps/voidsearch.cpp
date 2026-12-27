@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "voidlistener/core/gpu_processor.hpp"
+#include "voidlistener/core/rfi_mask.hpp"
 #include "voidlistener/io/data_source.hpp"
 
 namespace {
@@ -48,6 +49,7 @@ void print_usage(const char* prog) {
       << "    --zero-dm                       enable zero-DM subtraction\n"
       << "    --rfi-clean                     enable automatic RFI channel/time-block masking\n"
       << "    --rfi-sigma <S>                 RFI outlier threshold in MAD (default 5.0)\n"
+      << "    --mask <rfi_report.json>        apply RFI mask from voidrfi report\n"
       << "    --zap-freq <f1,f2,...>          birdie/RFI frequencies to suppress (Hz)\n"
       << "    --zaplist <file>                file with one birdie frequency per line (Hz)\n";
 }
@@ -104,9 +106,13 @@ size_t next_pow2(size_t x) {
 }
 
 struct MergedCandidate {
-  double dm = 0.0;
+  double dm = 0.0;       // weighted mean DM across contributing DM trials
+  double dm_err = 0.0;   // weighted std of DM across contributing DM trials
   double dm_min = 0.0;
   double dm_max = 0.0;
+  double dm_wsum = 0.0;  // weighted DM sum (weight = per-DM max S/N)
+  double dm_wsum2 = 0.0; // weighted DM^2 sum
+  double dm_wtot = 0.0;  // total weight
   double acc_mps2 = 0.0;
   double freq_hz = 0.0;
   double period_s = 0.0;
@@ -116,14 +122,33 @@ struct MergedCandidate {
   int ndm = 1;
   std::string known;
 
+  void init_dm_weight() {
+    const double w = std::max<double>(snr_max, 1e-6);
+    dm_wsum = w * dm;
+    dm_wsum2 = w * dm * dm;
+    dm_wtot = w;
+  }
+  void update_dm_stats() {
+    if (dm_wtot > 0.0) {
+      dm = dm_wsum / dm_wtot;
+      double var = dm_wsum2 / dm_wtot - dm * dm;
+      if (var < 0.0) var = 0.0;
+      dm_err = std::sqrt(var);
+    }
+  }
   void merge_dm(const MergedCandidate& o) {
     if (o.snr_max > snr_max) {
       snr_max = o.snr_max;
       freq_hz = o.freq_hz;
       period_s = o.period_s;
-      dm = o.dm;
       acc_mps2 = o.acc_mps2;
     }
+    // Weighted DM statistics: weight each contributing DM trial by its max S/N.
+    const double w = std::max<double>(o.snr_max, 1e-6);
+    dm_wsum += w * o.dm_min;
+    dm_wsum2 += w * o.dm_min * o.dm_min;
+    dm_wtot += w;
+    update_dm_stats();
     snr_sum += o.snr_sum;
     segments = std::max(segments, o.segments);
     dm_min = std::min(dm_min, o.dm_min);
@@ -215,6 +240,7 @@ int main(int argc, char** argv) {
   bool zero_dm = false;
   bool rfi_clean = false;
   double rfi_sigma = 5.0;
+  std::string mask_path;
   std::vector<double> zap_freqs;
 
   for (int i = 1; i < argc; ++i) {
@@ -281,6 +307,8 @@ int main(int argc, char** argv) {
       rfi_clean = true;
     } else if (arg == "--rfi-sigma") {
       rfi_sigma = std::atof(need("--rfi-sigma").c_str());
+    } else if (arg == "--mask") {
+      mask_path = need("--mask");
     } else if (arg == "--zap-freq") {
       const std::string spec = need("--zap-freq");
       size_t pos = 0;
@@ -349,7 +377,29 @@ int main(int argc, char** argv) {
       return 1;
     }
 
+    vl::RfiMask rfi_mask;
+    bool have_mask = false;
+    if (!mask_path.empty()) {
+      rfi_mask = vl::RfiMask::load_json(mask_path);
+      if (rfi_mask.nchan() != nchan) {
+        throw std::runtime_error("mask nchan (" + std::to_string(rfi_mask.nchan()) +
+                                 ") does not match file nchan (" + std::to_string(nchan) + ")");
+      }
+      rfi_mask.add_zapped_channels(zap_list);
+      have_mask = true;
+    }
     vl::GpuProcessor proc(nchan, freqs, h.tsamp);
+    if (have_mask) {
+      vl::ExternalRfiMask em;
+      em.nchan = rfi_mask.nchan();
+      em.ntime = rfi_mask.ntime();
+      em.block_dur_s = rfi_mask.block_duration_s();
+      em.block_times_s = rfi_mask.block_times_s();
+      em.chan_keep = rfi_mask.chan_keep();
+      em.time_chan_keep = rfi_mask.time_chan_keep();
+      em.t0_s = em.block_times_s.empty() ? 0.0 : em.block_times_s.front();
+      proc.set_external_mask(em);
+    }
     proc.set_dm_trials(dms);
 
     const size_t lookahead = proc.lookahead_samples();
@@ -472,6 +522,9 @@ int main(int argc, char** argv) {
             m.snr_max = c.snr;
             m.freq_hz = c.freq_hz;
             m.period_s = c.period_s;
+            m.dm_wtot = std::max<double>(m.snr_max, 1e-6);
+            m.dm_wsum = m.dm_wtot * m.dm;
+            m.dm_wsum2 = m.dm_wtot * m.dm * m.dm;
           }
           found = true;
           break;
@@ -489,6 +542,7 @@ int main(int argc, char** argv) {
         m.snr_sum = c.snr;
         m.segments = 1;
         m.ndm = 1;
+        m.init_dm_weight();
         merged.push_back(m);
       }
     }
@@ -550,7 +604,11 @@ int main(int argc, char** argv) {
           const double dm_gap = std::max(0.0, std::max(merged[i].dm_min, merged[j].dm_min) -
                                                   std::min(merged[i].dm_max, merged[j].dm_max));
           if (dm_gap > dm_tol) continue;
-          if (merged[j].snr_max < 0.25f * merged[i].snr_max) continue;
+          // Only treat j as the fundamental if it is reasonably strong and
+          // comparably persistent across segments (avoids weak/spurious
+          // sub-harmonics killing a bright real candidate).
+          if (merged[j].snr_max < 0.35f * merged[i].snr_max) continue;
+          if (merged[j].segments * 2 < merged[i].segments) continue;
           const double ratio = merged[i].freq_hz / merged[j].freq_hz;
           const int h = static_cast<int>(std::llround(ratio));
           if (h < 2 || h > 8) continue;
@@ -611,15 +669,21 @@ int main(int argc, char** argv) {
                                                          merged.size());
     if (show > 0) {
       std::cout << "\nTop candidates (sorted by max S/N):\n";
-      std::cout << std::setw(6) << "#" << std::setw(12) << "DM" << std::setw(14)
-                << "acc(m/s2)" << std::setw(16) << "period(ms)" << std::setw(16)
-                << "freq(Hz)" << std::setw(10) << "SNRmax" << std::setw(10) << "SNRsum"
-                << std::setw(8) << "nseg" << std::setw(7) << "nDM" << std::setw(12)
-                << "known\n";
+      std::cout << std::setw(6) << "#" << std::setw(20) << "DM (weighted +-err)"
+                << std::setw(13) << "DM range" << std::setw(14) << "acc(m/s2)" << std::setw(16)
+                << "period(ms)" << std::setw(16) << "freq(Hz)" << std::setw(10) << "SNRmax"
+                << std::setw(10) << "SNRsum" << std::setw(8) << "nseg" << std::setw(7)
+                << "nDM" << std::setw(12) << "known\n";
       std::cout << std::fixed;
       for (size_t i = 0; i < show; ++i) {
         const auto& m = merged[i];
-        std::cout << std::setw(6) << (i + 1) << std::setw(12) << std::setprecision(4) << m.dm
+        std::ostringstream dmstr;
+        dmstr << std::fixed << std::setprecision(2) << m.dm << "+-" << std::setprecision(2)
+              << m.dm_err;
+        std::ostringstream dmrange;
+        dmrange << std::fixed << std::setprecision(1) << m.dm_min << "-" << m.dm_max;
+        std::cout << std::setw(6) << (i + 1) << std::setw(20) << dmstr.str()
+                  << std::setw(13) << dmrange.str()
                   << std::setw(14) << std::setprecision(4) << m.acc_mps2
                   << std::setw(16) << std::setprecision(6) << m.period_s * 1000.0
                   << std::setw(16) << std::setprecision(6) << m.freq_hz << std::setw(10)
@@ -685,12 +749,12 @@ int main(int argc, char** argv) {
     if (!out_csv.empty()) {
       std::ofstream out(out_csv);
       if (!out) throw std::runtime_error("cannot open output file: " + out_csv);
-      out << "dm,acc_mps2,period_s,freq_hz,snr_max,snr_sum,segments,ndm,known\n";
+      out << "dm,dm_err,dm_min,dm_max,acc_mps2,period_s,freq_hz,snr_max,snr_sum,segments,ndm,known\n";
       out << std::setprecision(10);
       for (const auto& m : merged) {
-        out << m.dm << "," << m.acc_mps2 << "," << m.period_s << "," << m.freq_hz << ","
-            << m.snr_max << "," << m.snr_sum << "," << m.segments << "," << m.ndm << ","
-            << m.known << "\n";
+        out << m.dm << "," << m.dm_err << "," << m.dm_min << "," << m.dm_max << ","
+            << m.acc_mps2 << "," << m.period_s << "," << m.freq_hz << "," << m.snr_max << ","
+            << m.snr_sum << "," << m.segments << "," << m.ndm << "," << m.known << "\n";
       }
       std::cout << "Wrote       : " << merged.size() << " candidates to " << out_csv << "\n";
     }

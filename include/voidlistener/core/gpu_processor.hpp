@@ -15,6 +15,18 @@ inline double dispersion_delay_seconds(double dm, double freq_mhz, double fref_m
   return kDm * dm * (1.0 / f2 - 1.0 / fr2);
 }
 
+/// External RFI mask (e.g. loaded from a voidrfi report) applied on the GPU
+/// after normalization / zero-DM; masked samples are zeroed before dedispersion.
+struct ExternalRfiMask {
+  int nchan = 0;
+  int ntime = 0;
+  double block_dur_s = 0.0;
+  double t0_s = 0.0;
+  std::vector<double> block_times_s;           // [ntime] block start times [s]
+  std::vector<unsigned char> chan_keep;        // [nchan] 1 keep, 0 masked
+  std::vector<unsigned char> time_chan_keep;   // [ntime*nchan] 1 keep, 0 masked
+};
+
 struct PreprocessOptions {
   std::vector<int> zap_channels;  // channels to zero-weight
   bool normalize = true;          // per-channel subtract mean, divide by rms
@@ -96,6 +108,9 @@ class GpuProcessor {
 
   /// Enable dumping the dedispersed time series for a specific DM value.
   void set_dump_dm(double dm);
+
+  /// Apply an external RFI mask (channel + time-block) after normalization.
+  void set_external_mask(const ExternalRfiMask& mask);
 
   /// Enable per-channel folding at @dm and @period_seconds into nbins phase
   /// profiles (for frequency-vs-phase candidate diagnostics). Resets previous

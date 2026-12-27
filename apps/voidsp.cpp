@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "voidlistener/core/gpu_processor.hpp"
+#include "voidlistener/core/rfi_mask.hpp"
 #include "voidlistener/io/data_source.hpp"
 
 namespace {
@@ -40,6 +41,7 @@ void print_usage(const char* prog) {
       << "    --zero-dm                       enable zero-DM subtraction\n"
       << "    --rfi-clean                     enable automatic RFI channel/time-block masking\n"
       << "    --rfi-sigma <S>                 RFI outlier threshold in MAD (default 5.0)\n"
+      << "    --mask <rfi_report.json>        apply RFI mask from voidrfi report\n"
       << "    --segment <N>                   samples per GPU segment (default 1048576)\n";
 }
 
@@ -121,6 +123,7 @@ int main(int argc, char** argv) {
   bool zero_dm = false;
   bool rfi_clean = false;
   double rfi_sigma = 5.0;
+  std::string mask_path;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -166,6 +169,8 @@ int main(int argc, char** argv) {
       rfi_clean = true;
     } else if (arg == "--rfi-sigma") {
       rfi_sigma = std::atof(need("--rfi-sigma").c_str());
+    } else if (arg == "--mask") {
+      mask_path = need("--mask");
     } else if (arg == "--segment") {
       segment = static_cast<size_t>(std::strtoull(need("--segment").c_str(), nullptr, 10));
     } else if (!arg.empty() && arg[0] != '-') {
@@ -200,7 +205,29 @@ int main(int argc, char** argv) {
       for (int c = 0; c < nchan; ++c) freqs[static_cast<size_t>(c)] = h.fch1 + c * h.foff;
     }
 
+    vl::RfiMask rfi_mask;
+    bool have_mask = false;
+    if (!mask_path.empty()) {
+      rfi_mask = vl::RfiMask::load_json(mask_path);
+      if (rfi_mask.nchan() != nchan) {
+        throw std::runtime_error("mask nchan (" + std::to_string(rfi_mask.nchan()) +
+                                 ") does not match file nchan (" + std::to_string(nchan) + ")");
+      }
+      rfi_mask.add_zapped_channels(zap_list);
+      have_mask = true;
+    }
     vl::GpuProcessor proc(nchan, freqs, h.tsamp);
+    if (have_mask) {
+      vl::ExternalRfiMask em;
+      em.nchan = rfi_mask.nchan();
+      em.ntime = rfi_mask.ntime();
+      em.block_dur_s = rfi_mask.block_duration_s();
+      em.block_times_s = rfi_mask.block_times_s();
+      em.chan_keep = rfi_mask.chan_keep();
+      em.time_chan_keep = rfi_mask.time_chan_keep();
+      em.t0_s = em.block_times_s.empty() ? 0.0 : em.block_times_s.front();
+      proc.set_external_mask(em);
+    }
     proc.set_dm_trials(dms);
     const size_t lookahead = proc.lookahead_samples();
     if (segment < lookahead + 2) segment = lookahead + 2;

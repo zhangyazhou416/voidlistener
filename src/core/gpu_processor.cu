@@ -404,6 +404,30 @@ __global__ void gather_widths_kernel(const unsigned short* __restrict__ width, i
   }
 }
 
+// Zero samples according to an external channel + time-block RFI mask.
+__global__ void apply_external_mask_kernel(float* __restrict__ ch, int nsamp, int nchan,
+                                           long long global_offset, double tsamp,
+                                           const double* __restrict__ block_times, int ntime,
+                                           double t0, double dur,
+                                           const unsigned char* __restrict__ chan_keep,
+                                           const unsigned char* __restrict__ time_mask) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= nsamp || ntime <= 0) return;
+  const double t = static_cast<double>(global_offset + i) * tsamp;
+  if (t < block_times[0]) return;
+  int j = static_cast<int>(floor((t - t0) / dur));
+  if (j < 0) j = 0;
+  if (j >= ntime) j = ntime - 1;
+  while (j + 1 < ntime && block_times[j + 1] <= t) ++j;
+  while (j > 0 && block_times[j] > t) --j;
+  if (t >= block_times[j] + dur * 1.001) return;
+  for (int c = 0; c < nchan; ++c) {
+    if (!chan_keep[c] || !time_mask[static_cast<size_t>(j) * nchan + c]) {
+      ch[static_cast<size_t>(c) * nsamp + i] = 0.0f;
+    }
+  }
+}
+
 // Suppress known birdie / RFI frequencies (Hz) in the normalized power spectra,
 // setting bins within +-half_width of each listed frequency to the noise mean.
 __global__ void zap_freqs_kernel(float* __restrict__ pn, int nfreq, int batch, double df,
@@ -612,6 +636,11 @@ struct GpuProcessor::Impl {
   DeviceBuffer<double> d_bsum;          // RFI block sums [nchan][nblocks]
   DeviceBuffer<double> d_bsumsq;        // RFI block sum-of-squares
   DeviceBuffer<unsigned char> d_block_mask;
+  bool ext_mask_enabled = false;
+  ExternalRfiMask ext_mask;
+  DeviceBuffer<double> d_ext_times;
+  DeviceBuffer<unsigned char> d_ext_chan_keep;
+  DeviceBuffer<unsigned char> d_ext_time_keep;
   std::vector<unsigned char> last_block_mask_host;
   std::vector<double> last_block_rms_host;
   DeviceBuffer<float> d_shifts;    // [ndm][nchan]
@@ -695,7 +724,7 @@ struct GpuProcessor::Impl {
   // Upload + transpose + per-channel normalization + channel mask + optional
   // zero-DM. Returns valid sample count (nsamples - lookahead) and leaves
   // channel-major preprocessed data in d_ch.
-  size_t preprocess_segment(const float* host_input, size_t nsamples,
+  size_t preprocess_segment(const float* host_input, size_t nsamples, uint64_t global_offset,
                             const PreprocessOptions& opts) {
     if (!host_input) throw std::runtime_error("GpuProcessor: null input");
     if (nsamples <= lookahead) return 0;
@@ -914,6 +943,17 @@ struct GpuProcessor::Impl {
       zero_dm_kernel<<<blocks, threads>>>(d_ch.ptr, nsamp_in, nchan, d_mask.ptr, d_counts.ptr);
       check_cuda(cudaGetLastError(), "zero_dm_kernel");
     }
+
+    // 6) apply external RFI mask (channel + time-block) after normalization
+    if (ext_mask_enabled && ext_mask.ntime > 0) {
+      dim3 block(256);
+      dim3 grid(static_cast<unsigned>((nsamp_in + 255) / 256));
+      apply_external_mask_kernel<<<grid, block>>>(
+          d_ch.ptr, nsamp_in, nchan, static_cast<long long>(global_offset), tsamp,
+          d_ext_times.ptr, ext_mask.ntime, ext_mask.t0_s, ext_mask.block_dur_s,
+          d_ext_chan_keep.ptr, d_ext_time_keep.ptr);
+      check_cuda(cudaGetLastError(), "apply_external_mask_kernel");
+    }
     return nsamples - lookahead;
   }
 };
@@ -932,7 +972,7 @@ std::vector<SinglePulseEvent> GpuProcessor::single_pulse_segment(
   if (!host_input || nsamples <= im.lookahead || im.dms.empty()) return out;
   if (sp.top_events < 1) throw std::runtime_error("single_pulse_segment: top_events < 1");
   const int max_width = std::max(1, sp.max_width);
-  const size_t produced = im.preprocess_segment(host_input, nsamples, opts);
+  const size_t produced = im.preprocess_segment(host_input, nsamples, global_offset, opts);
   if (produced == 0) return out;
   const size_t ndm = im.dms.size();
   const int nchan = im.nchan;
@@ -1087,6 +1127,31 @@ void GpuProcessor::set_dump_dm(double dm) {
   im.dumped_host.clear();
 }
 
+void GpuProcessor::set_external_mask(const ExternalRfiMask& mask) {
+  Impl& im = *impl_;
+  if (mask.nchan != im.nchan) {
+    throw std::runtime_error("GpuProcessor: external mask nchan mismatch");
+  }
+  im.ext_mask = mask;
+  im.ext_mask_enabled = (mask.ntime > 0 && !mask.block_times_s.empty());
+  if (!im.ext_mask_enabled) return;
+  im.ext_mask.t0_s = mask.block_times_s.front();
+  im.d_ext_times.ensure(mask.block_times_s.size());
+  check_cuda(cudaMemcpy(im.d_ext_times.ptr, mask.block_times_s.data(),
+                        mask.block_times_s.size() * sizeof(double), cudaMemcpyHostToDevice),
+             "upload external mask block times");
+  im.d_ext_chan_keep.ensure(mask.chan_keep.size());
+  check_cuda(cudaMemcpy(im.d_ext_chan_keep.ptr, mask.chan_keep.data(),
+                        mask.chan_keep.size() * sizeof(unsigned char),
+                        cudaMemcpyHostToDevice),
+             "upload external mask chan_keep");
+  im.d_ext_time_keep.ensure(mask.time_chan_keep.size());
+  check_cuda(cudaMemcpy(im.d_ext_time_keep.ptr, mask.time_chan_keep.data(),
+                        mask.time_chan_keep.size() * sizeof(unsigned char),
+                        cudaMemcpyHostToDevice),
+             "upload external mask time_chan_keep");
+}
+
 void GpuProcessor::set_channel_fold(double dm, double period_seconds, int nbins) {
   Impl& im = *impl_;
   if (!(period_seconds > 0.0)) {
@@ -1116,7 +1181,7 @@ size_t GpuProcessor::process_segment(const float* host_input, size_t nsamples,
   const size_t ndm = im.dms.size();
   const int nchan = im.nchan;
 
-  const size_t out_len = im.preprocess_segment(host_input, nsamples, opts);
+  const size_t out_len = im.preprocess_segment(host_input, nsamples, global_offset, opts);
   if (out_len == 0) return 0;
 
   // 6) dedispersion for all DM trials
@@ -1185,7 +1250,6 @@ size_t GpuProcessor::process_segment(const float* host_input, size_t nsamples,
 std::vector<PeriodicCandidate> GpuProcessor::search_segment(
     const float* host_input, size_t nsamples, uint64_t global_offset,
     const PreprocessOptions& opts, const PeriodicSearchOptions& sopts, int segment_index) {
-  (void)global_offset;
   Impl& im = *impl_;
   std::vector<PeriodicCandidate> out;
   if (!host_input) throw std::runtime_error("GpuProcessor: null input");
@@ -1236,7 +1300,7 @@ std::vector<PeriodicCandidate> GpuProcessor::search_segment(
                             static_cast<size_t>(batch);
 
   // Preprocess once for this segment.
-  const size_t produced = im.preprocess_segment(host_input, nsamples, opts);
+  const size_t produced = im.preprocess_segment(host_input, nsamples, global_offset, opts);
   if (produced == 0) return out;
 
   // Upload padded shifts (extra rows are zero-padded dummy DM trials).
