@@ -88,12 +88,18 @@ extraction per DM per segment, and merging of peaks across segments.
     --harmonics 4 --min-snr 6 --top-k 3 --out cands.csv --top 20
 # Binary (Doppler) acceleration search:
 ./build/voidsearch <file> --dm-range 0:200:0.5 --fmax 2000 --acc-max 100
+# Write PRESTO binary (fourierprops) candidates for prepfold:
+./build/voidsearch <file> --dm-range 0:200:0.5 --cand-out cands.cand
 # Options: --fft-size N (power of 2), --zap, --no-normalize, --zero-dm,
 #          --rfi-clean, --rfi-sigma S, --zap-freq f1,f2 --zaplist file
 #          --min-segments, --acc-max <m/s^2>, --acc-step <m/s^2>
 ```
 
 Candidate output CSV columns: `dm, acc_mps2, period_s, freq_hz, snr_max, snr_sum, segments`.
+Harmonically related candidates (f = h*f_lo, h = 2..8, nearby DM, comparable
+S/N) are removed automatically (`--keep-harmonics` to keep all).
+`--cand-out` writes an array of PRESTO `fourierprops` structs (binary `.cand`,
+88 bytes each) compatible with `prepfold -accelcand` indexing.
 With `--acc-max`, each DM trial is searched over a symmetric grid of
 line-of-sight accelerations using time-domain Doppler resampling before the
 FFT (trial spacing chosen so the phase drift at `--fmax` stays below ~1/4 turn
@@ -118,6 +124,9 @@ python3 scripts/plot_candidate.py cand_prefix.json cand_prefix.png
 # Options: --dm-range a:b:s, --zap, --no-normalize, --zero-dm, --segment N
 ```
 
+`voidcand` also writes a PRESTO `prepfold`-compatible `.bestprof` file
+(`<prefix>.bestprof`, same comment header fields and profile table).
+
 The plot follows PRESTO's classic `prepfold` candidate layout: "2 Pulses of
 Best Profile" with average line and 1-sigma error bar, Candidate/Telescope/
 Epoch and folding statistics text, "Search Information" (RA/DEC, DOF_eff,
@@ -136,5 +145,7 @@ PRESTO-compatible fold statistics (`data_avg/std`, `profile_avg/std`,
 3. GPU FFT periodic search + harmonic summing + peak finder (done): `voidsearch`
    (with optional Doppler acceleration search)
 4. Candidate folding / diagnostics / plotting (done): `voidcand` + `scripts/plot_candidate.py`
-5. Acceleration search (done), auto RFI mask + zaplist (done);
-   remaining: harmonic dedup, PRESTO `.cand`/`.bestprof` output, single-pulse search
+5. Acceleration search (done), auto RFI mask + zaplist (done),
+   harmonic dedup + PRESTO `.cand`/`.bestprof` output (done);
+   remaining: cross-DM candidate clustering / known pulsar cross-match,
+   single-pulse search, barycentric correction

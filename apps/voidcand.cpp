@@ -170,6 +170,47 @@ double presto_redchi(const double* p, int bins, double data_var, size_t nsamp) {
   return chi / (prof_var * static_cast<double>(bins - 1));
 }
 
+// log P(chi2_dof > chi), robust in the far tail (for PRESTO-style Prob(Noise)).
+double log_chi2_sf(double chi, double dof) {
+  constexpr double kPi = 3.14159265358979323846;
+  if (!(chi > 0.0) || !(dof > 0.0)) return 0.0;
+  const double a = 0.5 * dof;
+  const double x = 0.5 * chi;
+  if (x < a + 10.0) {
+    const double z = (std::pow(chi / dof, 1.0 / 3.0) - (1.0 - 2.0 / (9.0 * dof))) /
+                     std::sqrt(2.0 / (9.0 * dof));
+    const double p = 0.5 * std::erfc(z / std::sqrt(2.0));
+    return p > 0.0 ? std::log(p) : -1e300;
+  }
+  double term = 1.0, series = 1.0;
+  for (int k = 1; k < 40; ++k) {
+    term *= (a - k) / x;
+    series += term;
+    if (std::fabs(term) < 1e-13 * std::fabs(series)) break;
+  }
+  if (series <= 0.0) series = 1.0 + (a - 1.0) / x;
+  if (series <= 0.0) series = 1.0;
+  (void)kPi;
+  return (a - 1.0) * std::log(x) - x - std::lgamma(a) + std::log(series);
+}
+
+double sigma_from_logp(double logp) {
+  constexpr double kPi = 3.14159265358979323846;
+  double sigma = std::sqrt(std::max(0.0, -2.0 * logp));
+  for (int i = 0; i < 8; ++i) {
+    const double denom =
+        logp + std::log(std::max(sigma, 1e-12)) + 0.5 * std::log(kPi / 2.0);
+    if (denom >= 0.0) break;
+    const double ns = std::sqrt(-2.0 * denom);
+    if (std::fabs(ns - sigma) < 1e-6 * std::max(1.0, sigma)) {
+      sigma = ns;
+      break;
+    }
+    sigma = ns;
+  }
+  return sigma;
+}
+
 std::string json_escape(const std::string& s) {
   std::string out;
   for (char c : s) {
@@ -634,6 +675,56 @@ int main(int argc, char** argv) {
     jf << "}\n";
     jf.close();
     std::cout << "Wrote       : " << json_path << "\n";
+
+    // PRESTO prepfold-compatible .bestprof file
+    {
+      const std::string bp_path = out_prefix + ".bestprof";
+      std::ofstream bp(bp_path);
+      if (!bp) throw std::runtime_error("cannot open bestprof file: " + bp_path);
+      const double chi = profile_redchi * static_cast<double>(bins - 1);
+      const double logp = log_chi2_sf(chi, static_cast<double>(bins - 1));
+      const double prob = (logp < -700.0) ? 0.0 : std::exp(logp);
+      const double sigma = sigma_from_logp(logp);
+      bp << std::setprecision(15);
+      bp << "# Input file       =  " << h.filename << "\n";
+      bp << "# Candidate        =  " << (h.source_name.empty() ? out_prefix : h.source_name)
+         << "\n";
+      bp << "# Telescope        =  " << h.telescope << "\n";
+      bp << "# Epoch_topo       =  " << std::setprecision(12) << h.tstart_mjd << "\n";
+      bp << "# Epoch_bary       =  N/A\n";
+      bp << "# T_sample         =  " << std::setprecision(6) << h.tsamp << "\n";
+      bp << "# Data Folded      =  " << std::fixed << std::setprecision(0) << nsamp << "\n";
+      bp << std::setprecision(15) << std::defaultfloat;
+      bp << "# Data Avg         =  " << data_avg << "\n";
+      bp << "# Data StdDev      =  " << std::sqrt(data_var) << "\n";
+      bp << "# Profile Bins     =  " << bins << "\n";
+      bp << "# Profile Avg      =  " << profile_avg << "\n";
+      bp << "# Profile StdDev   =  " << profile_std << "\n";
+      bp << "# Reduced chi-sqr  =  " << std::setprecision(3) << profile_redchi << "\n";
+      bp << std::setprecision(3) << std::scientific;
+      bp << "# Prob(Noise)      <  " << prob << "   (~" << std::fixed << std::setprecision(1)
+         << sigma << " sigma)\n";
+      bp << std::defaultfloat << std::setprecision(15);
+      bp << "# Best DM          =  " << std::setprecision(3) << cand_dm << "\n";
+      bp << "# P_topo (ms)      =  " << period * 1000.0 << " +/- 0\n";
+      bp << "# P'_topo (s/s)    =  N/A\n";
+      bp << "# P''_topo (s/s^2) =  N/A\n";
+      bp << "# P_bary (ms)      =  N/A\n";
+      bp << "# P'_bary (s/s)    =  N/A\n";
+      bp << "# P''_bary (s/s^2) =  N/A\n";
+      bp << "# P_orb (s)        =  N/A\n";
+      bp << "# asin(i)/c (s)    =  N/A\n";
+      bp << "# eccentricity     =  N/A\n";
+      bp << "# w (rad)          =  N/A\n";
+      bp << "# T_peri           =  N/A\n";
+      bp << "######################################################\n";
+      bp << std::setprecision(7);
+      for (int b = 0; b < bins; ++b) {
+        bp << std::setw(4) << b << "  " << profile[static_cast<size_t>(b)] << "\n";
+      }
+      std::cout << "Best profile is in  '" << bp_path << "'.\n";
+    }
+
     std::cout << "Plot with   : python3 scripts/plot_candidate.py " << json_path << " "
               << out_prefix << ".png\n";
     (void)cand_index;

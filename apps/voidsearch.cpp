@@ -36,6 +36,8 @@ void print_usage(const char* prog) {
       << "    --min-segments <N>              only keep candidates seen in >= N segments (default 1)\n"
       << "    --out <file.csv>                write merged candidate list as CSV\n"
       << "    --top <K>                       show top K candidates (default 20)\n"
+      << "    --keep-harmonics                keep harmonically related candidates\n"
+      << "    --cand-out <file.cand>          write PRESTO binary (fourierprops) candidate file\n"
       << "  Preprocessing:\n"
       << "    --zap <list>                    channels to zap, e.g. 0,5,10:20\n"
       << "    --no-normalize                  disable per-channel mean/rms normalization\n"
@@ -127,6 +129,8 @@ int main(int argc, char** argv) {
   double acc_step = 0.0;
   int min_segments = 1;
   std::string out_csv;
+  std::string cand_out;
+  bool keep_harmonics = false;
   int top_show = 20;
   std::vector<int> zap_list;
   bool normalize = true;
@@ -174,6 +178,10 @@ int main(int argc, char** argv) {
       min_segments = std::atoi(need("--min-segments").c_str());
     } else if (arg == "--out") {
       out_csv = need("--out");
+    } else if (arg == "--cand-out") {
+      cand_out = need("--cand-out");
+    } else if (arg == "--keep-harmonics") {
+      keep_harmonics = true;
     } else if (arg == "--top") {
       top_show = std::atoi(need("--top").c_str());
     } else if (arg == "--zap") {
@@ -405,6 +413,54 @@ int main(int argc, char** argv) {
       return a.snr_sum > b.snr_sum;
     });
 
+    // Remove candidates that are harmonics (f/h, h=2..8) of another candidate
+    // at a nearby DM with comparable significance (PRESTO sifting-style).
+    if (!keep_harmonics && merged.size() > 1) {
+      double dm_step = 0.0;
+      {
+        std::vector<double> sorted_dm = dms;
+        std::sort(sorted_dm.begin(), sorted_dm.end());
+        double best = 1e30;
+        for (size_t i = 1; i < sorted_dm.size(); ++i) {
+          const double diff = sorted_dm[i] - sorted_dm[i - 1];
+          if (diff > 1e-9 && diff < best) best = diff;
+        }
+        dm_step = (best < 1e29) ? best : 0.0;
+      }
+      std::vector<bool> harmonic(merged.size(), false);
+      for (size_t i = 0; i < merged.size(); ++i) {
+        if (merged[i].freq_hz <= 0.0) continue;
+        const double dm_tol = std::max(3.0 * dm_step, 0.02 * std::fabs(merged[i].dm));
+        for (size_t j = 0; j < merged.size(); ++j) {
+          if (i == j || harmonic[j]) continue;
+          if (merged[j].freq_hz <= 0.0 || merged[j].freq_hz >= merged[i].freq_hz) continue;
+          if (std::fabs(merged[j].dm - merged[i].dm) > dm_tol) continue;
+          if (merged[j].snr_sum < 0.25 * merged[i].snr_sum) continue;
+          const double ratio = merged[i].freq_hz / merged[j].freq_hz;
+          const int h = static_cast<int>(std::llround(ratio));
+          if (h < 2 || h > 8) continue;
+          const double ftol = std::max(2.0 * df, 0.001 * merged[i].freq_hz);
+          if (std::fabs(merged[i].freq_hz - h * merged[j].freq_hz) <= ftol) {
+            harmonic[i] = true;
+            break;
+          }
+        }
+      }
+      size_t n_harm = 0;
+      std::vector<MergedCandidate> kept;
+      kept.reserve(merged.size());
+      for (size_t i = 0; i < merged.size(); ++i) {
+        if (harmonic[i]) {
+          ++n_harm;
+        } else {
+          kept.push_back(merged[i]);
+        }
+      }
+      merged.swap(kept);
+      std::cout << "Harmonic dedup: removed " << n_harm
+                << " harmonic candidate(s) (use --keep-harmonics to keep)\n";
+    }
+
     std::cout << "Merged      : " << merged.size() << " candidate(s) (min segments = "
               << min_segments << ")\n";
     const size_t show = top_show <= 0 ? merged.size()
@@ -426,6 +482,59 @@ int main(int argc, char** argv) {
                   << std::setprecision(2) << m.snr_max << std::setw(10) << std::setprecision(2)
                   << m.snr_sum << std::setw(10) << m.segments << "\n";
       }
+    }
+
+    if (!cand_out.empty()) {
+      // PRESTO fourierprops binary candidate format (array of structs, no header).
+      struct PrestoFourierProps {
+        double r;      // Fourier frequency (bins) at start of observation
+        float rerr;    // error in r
+        double z;      // Fourier frequency derivative (bins) = T^2 * fdot
+        float zerr;    // error in z
+        double w;      // 2nd Fourier derivative (jerk)
+        float werr;    // error in w
+        float pow;     // normalized power
+        float powerr;  // error in power
+        float sig;     // significance (sigma)
+        float rawpow;  // raw power
+        float phs;
+        float phserr;
+        float cen;
+        float cenerr;
+        float pur;
+        float purerr;
+        float locpow;
+      };
+      static_assert(sizeof(PrestoFourierProps) == 88,
+                    "PRESTO fourierprops struct size mismatch");
+      std::ofstream cf(cand_out, std::ios::binary);
+      if (!cf) throw std::runtime_error("cannot open candidate file: " + cand_out);
+      const double T_obs = static_cast<double>(fft_size) * h.tsamp;
+      for (const auto& m : merged) {
+        PrestoFourierProps fp{};
+        fp.r = m.freq_hz * T_obs;
+        fp.rerr = 0.5f;
+        // Doppler: fdot = a * f / c  =>  z = T^2 * fdot
+        const double fdot = m.acc_mps2 * m.freq_hz / 299792458.0;
+        fp.z = fdot * T_obs * T_obs;
+        fp.zerr = 1.0f;
+        fp.w = 0.0;
+        fp.werr = 0.0f;
+        fp.pow = m.snr_max;
+        fp.powerr = 0.0f;
+        fp.sig = m.snr_max;
+        fp.rawpow = m.snr_max;
+        fp.phs = 0.0f;
+        fp.phserr = 0.0f;
+        fp.cen = 0.0f;
+        fp.cenerr = 0.0f;
+        fp.pur = 0.0f;
+        fp.purerr = 0.0f;
+        fp.locpow = 1.0f;
+        cf.write(reinterpret_cast<const char*>(&fp), sizeof(fp));
+      }
+      std::cout << "Wrote       : " << merged.size()
+                << " PRESTO binary candidates to " << cand_out << "\n";
     }
 
     if (!out_csv.empty()) {
