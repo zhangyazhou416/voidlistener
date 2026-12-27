@@ -19,6 +19,8 @@ struct PreprocessOptions {
   std::vector<int> zap_channels;  // channels to zero-weight
   bool normalize = true;          // per-channel subtract mean, divide by rms
   bool zero_dm = false;           // subtract per-sample mean over active channels
+  bool rfi_clean = false;         // automatic channel + time-block RFI masking
+  double rfi_sigma = 5.0;         // MAD threshold for RFI outliers
 };
 
 struct PeriodicSearchOptions {
@@ -30,6 +32,7 @@ struct PeriodicSearchOptions {
   int fft_size = 0;      // power of two; must be >= valid samples of the segment
   double acc_max_mps2 = 0.0;   // max |line-of-sight acceleration| to search [m/s^2]
   double acc_step_mps2 = 0.0;  // acceleration trial spacing (0 = auto)
+  std::vector<double> zap_freqs_hz;  // birdie / RFI frequencies to suppress (Hz)
 };
 
 struct PeriodicCandidate {
@@ -111,6 +114,10 @@ class GpuProcessor {
 
   /// Channel mask (1 = active, 0 = zapped) computed from the last processed segment.
   std::vector<unsigned char> last_channel_mask() const;
+
+  /// Per-channel time-block RFI mask from the last processed segment,
+  /// layout [nchan][nblocks] (empty if rfi_clean was not enabled).
+  std::vector<unsigned char> last_block_mask() const;
 
   /// Host copy of the dedispersed time series for the dump DM (all segments).
   const std::vector<float>& dumped_timeseries() const;

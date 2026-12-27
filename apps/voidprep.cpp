@@ -35,6 +35,8 @@ void print_usage(const char* prog) {
       << "    --zap <list>                    channels to zap, e.g. 0,5,10:20\n"
       << "    --no-normalize                  disable per-channel mean/rms normalization\n"
       << "    --zero-dm                       enable zero-DM subtraction\n"
+      << "    --rfi-clean                     enable automatic RFI channel/time-block masking\n"
+      << "    --rfi-sigma <S>                 RFI outlier threshold in MAD (default 5.0)\n"
       << "    --segment <N>                   samples per GPU segment (default 1048576)\n";
 }
 
@@ -98,6 +100,8 @@ int main(int argc, char** argv) {
   std::vector<int> zap_list;
   bool normalize = true;
   bool zero_dm = false;
+  bool rfi_clean = false;
+  double rfi_sigma = 5.0;
   size_t segment = 1u << 20;
   std::string dump_path;
   bool have_dump_dm = false;
@@ -135,6 +139,10 @@ int main(int argc, char** argv) {
       normalize = false;
     } else if (arg == "--zero-dm") {
       zero_dm = true;
+    } else if (arg == "--rfi-clean") {
+      rfi_clean = true;
+    } else if (arg == "--rfi-sigma") {
+      rfi_sigma = std::atof(need("--rfi-sigma").c_str());
     } else if (arg == "--segment") {
       segment = static_cast<size_t>(std::strtoull(need("--segment").c_str(), nullptr, 10));
     } else if (arg == "--dump-tim") {
@@ -212,6 +220,8 @@ int main(int argc, char** argv) {
       o.zap_channels = zap_list;
       o.normalize = normalize;
       o.zero_dm = zero_dm;
+      o.rfi_clean = rfi_clean;
+      o.rfi_sigma = rfi_sigma;
       return o;
     }();
 
@@ -248,6 +258,17 @@ int main(int argc, char** argv) {
       }
       std::cout << "Channel mask: " << (mask.size() - zapped) << " active, " << zapped
                 << " zapped\n";
+      if (rfi_clean) {
+        const auto bm = proc.last_block_mask();
+        if (!bm.empty()) {
+          size_t masked = 0;
+          for (auto v : bm)
+            if (!v) ++masked;
+          std::cout << "RFI blocks  : " << masked << " / " << bm.size() << " ("
+                    << std::fixed << std::setprecision(2)
+                    << (100.0 * masked / bm.size()) << "%) time blocks masked\n";
+        }
+      }
     }
     std::cout << "Processed   : " << global << " samples (" << std::setprecision(6)
               << global * h.tsamp << " s) in " << segments_done << " segment(s), " << elapsed

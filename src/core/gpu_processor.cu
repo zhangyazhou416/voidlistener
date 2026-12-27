@@ -74,6 +74,64 @@ __global__ void transpose_kernel(const float* __restrict__ in, float* __restrict
   }
 }
 
+// Per-channel, per-time-block sums for RFI statistics.
+__global__ void block_stats_kernel(const float* __restrict__ ch, int nsamp, int nchan,
+                                   int nblocks, int block_len, double* __restrict__ bsum,
+                                   double* __restrict__ bsumsq) {
+  const int c = blockIdx.y;
+  const int b = blockIdx.x;
+  const int start = b * block_len;
+  const int end = min(nsamp, start + block_len);
+  double s = 0.0, sq = 0.0;
+  const float* row = ch + static_cast<size_t>(c) * nsamp;
+  for (int i = start + threadIdx.x; i < end; i += blockDim.x) {
+    const float v = row[i];
+    s += v;
+    sq += static_cast<double>(v) * v;
+  }
+  __shared__ double ss[256];
+  __shared__ double ssq[256];
+  ss[threadIdx.x] = s;
+  ssq[threadIdx.x] = sq;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) {
+      ss[threadIdx.x] += ss[threadIdx.x + stride];
+      ssq[threadIdx.x] += ssq[threadIdx.x + stride];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    const size_t idx = static_cast<size_t>(c) * nblocks + b;
+    bsum[idx] = ss[0];
+    bsumsq[idx] = ssq[0];
+  }
+}
+
+// Normalize with channel + time-block RFI masks (masked samples -> 0).
+__global__ void normalize_masked_kernel(float* __restrict__ ch, int nsamp, int nchan,
+                                        const float* __restrict__ means,
+                                        const float* __restrict__ rms,
+                                        const unsigned char* __restrict__ chan_mask,
+                                        const unsigned char* __restrict__ block_mask,
+                                        int nblocks, int block_len, int do_normalize) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int c = blockIdx.y;
+  if (i >= nsamp || c >= nchan) return;
+  float* ptr = ch + static_cast<size_t>(c) * nsamp + i;
+  if (!chan_mask[c] || rms[c] <= 0.0f) {
+    *ptr = 0.0f;
+    return;
+  }
+  int blk = i / block_len;
+  if (blk >= nblocks) blk = nblocks - 1;
+  if (!block_mask[static_cast<size_t>(c) * nblocks + blk]) {
+    *ptr = 0.0f;
+    return;
+  }
+  if (do_normalize) *ptr = (*ptr - means[c]) / rms[c];
+}
+
 // Per-channel mean and rms over a channel-major [nchan][nsamp] buffer.
 __global__ void channel_stats_kernel(const float* __restrict__ ch, int nsamp,
                                      float* __restrict__ means, float* __restrict__ rms) {
@@ -296,6 +354,23 @@ __global__ void normalize_spectrum_kernel(const float* __restrict__ power,
   pn[idx] = (smooth > 0.0f) ? (power[idx] / smooth) : 0.0f;
 }
 
+// Suppress known birdie / RFI frequencies (Hz) in the normalized power spectra,
+// setting bins within +-half_width of each listed frequency to the noise mean.
+__global__ void zap_freqs_kernel(float* __restrict__ pn, int nfreq, int batch, double df,
+                                 const double* __restrict__ freqs, int nfreqs,
+                                 int half_width) {
+  const int row = blockIdx.y;
+  const int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (row >= batch || k >= nfreq) return;
+  for (int z = 0; z < nfreqs; ++z) {
+    const int k0 = static_cast<int>(llround(freqs[z] / df));
+    if (abs(k - k0) <= half_width) {
+      pn[static_cast<size_t>(row) * nfreq + k] = 1.0f;
+      return;
+    }
+  }
+}
+
 // Combined fundamental + harmonic-summed S/N spectrum.
 __global__ void harmonic_snr_kernel(const float* __restrict__ pn, float* __restrict__ snr,
                                     int nfreq, int batch, int harmonics, int kmin, int kmax) {
@@ -484,6 +559,10 @@ struct GpuProcessor::Impl {
   DeviceBuffer<float> d_counts;    // 1 float: active channel count
   DeviceBuffer<unsigned char> d_user_mask;
   DeviceBuffer<unsigned char> d_mask;
+  DeviceBuffer<double> d_bsum;          // RFI block sums [nchan][nblocks]
+  DeviceBuffer<double> d_bsumsq;        // RFI block sum-of-squares
+  DeviceBuffer<unsigned char> d_block_mask;
+  std::vector<unsigned char> last_block_mask_host;
   DeviceBuffer<float> d_shifts;    // [ndm][nchan]
   DeviceBuffer<float> d_dedisp;    // [ndm][out_len]
 
@@ -520,6 +599,7 @@ struct GpuProcessor::Impl {
   DeviceBuffer<float> d_snr;         // [batch][nfreq]
   DeviceBuffer<float> d_blkmeans;    // [batch][nblocks]
   DeviceBuffer<float> d_shifts_pad;  // [padded_ndm][nchan]
+  DeviceBuffer<double> d_zap_freqs;  // [n_zap_freqs]
   DeviceBuffer<float> d_peak_val;    // [batch][top_k]
   DeviceBuffer<int> d_peak_idx;      // [batch][top_k]
   cufftHandle fft_plan = 0;
@@ -582,12 +662,165 @@ struct GpuProcessor::Impl {
       check_cuda(cudaGetLastError(), "transpose_kernel");
     }
 
-    // 2) channel statistics
-    channel_stats_kernel<<<nchan, 256>>>(d_ch.ptr, nsamp_in, d_mean.ptr, d_rms.ptr);
-    check_cuda(cudaGetLastError(), "channel_stats_kernel");
+    // 2-4) channel statistics / masks / normalization
+    if (opts.rfi_clean) {
+      last_block_mask_host.clear();
+      // ~0.5 s time blocks, between 4 and 128 blocks per segment.
+      const double seg_dur = static_cast<double>(nsamp_in) * tsamp;
+      int nblocks = static_cast<int>(std::llround(seg_dur / 0.5));
+      nblocks = std::min(128, std::max(4, nblocks));
+      if (nblocks > nsamp_in) nblocks = nsamp_in;
+      const int block_len = (nsamp_in + nblocks - 1) / nblocks;
+      d_bsum.ensure(static_cast<size_t>(nchan) * nblocks);
+      d_bsumsq.ensure(static_cast<size_t>(nchan) * nblocks);
+      {
+        dim3 grid(static_cast<unsigned>(nblocks), static_cast<unsigned>(nchan));
+        block_stats_kernel<<<grid, 256>>>(d_ch.ptr, nsamp_in, nchan, nblocks, block_len,
+                                          d_bsum.ptr, d_bsumsq.ptr);
+        check_cuda(cudaGetLastError(), "block_stats_kernel");
+      }
+      std::vector<double> bsum(static_cast<size_t>(nchan) * nblocks);
+      std::vector<double> bsumsq(static_cast<size_t>(nchan) * nblocks);
+      check_cuda(cudaMemcpy(bsum.data(), d_bsum.ptr, bsum.size() * sizeof(double),
+                            cudaMemcpyDeviceToHost),
+                 "download RFI block sums");
+      check_cuda(cudaMemcpy(bsumsq.data(), d_bsumsq.ptr, bsumsq.size() * sizeof(double),
+                            cudaMemcpyDeviceToHost),
+                 "download RFI block sumsq");
 
-    // 3) build channel mask: user zap list + finite/non-zero rms
-    {
+      auto block_count = [&](int b) {
+        const int bstart = b * block_len;
+        const int bend = std::min(nsamp_in, bstart + block_len);
+        return std::max(0, bend - bstart);
+      };
+      auto median = [](std::vector<double> v) -> double {
+        if (v.empty()) return 0.0;
+        const size_t n = v.size();
+        std::nth_element(v.begin(), v.begin() + static_cast<long>(n / 2), v.end());
+        double m = v[n / 2];
+        if (n % 2 == 0) {
+          std::nth_element(v.begin(), v.begin() + static_cast<long>(n / 2 - 1), v.end());
+          m = 0.5 * (m + v[n / 2 - 1]);
+        }
+        return m;
+      };
+      auto block_rms = [&](int c, int b, bool& ok) -> double {
+        const int cnt = block_count(b);
+        if (cnt <= 0) {
+          ok = true;
+          return 0.0;
+        }
+        const size_t idx = static_cast<size_t>(c) * nblocks + b;
+        const double mean = bsum[idx] / cnt;
+        double var = bsumsq[idx] / cnt - mean * mean;
+        ok = std::isfinite(var) && std::isfinite(mean);
+        if (var < 0.0) var = 0.0;
+        return std::sqrt(var);
+      };
+
+      std::vector<double> med_r(static_cast<size_t>(nchan), 0.0);
+      std::vector<double> mad_r(static_cast<size_t>(nchan), 0.0);
+      for (int c = 0; c < nchan; ++c) {
+        std::vector<double> rbs(static_cast<size_t>(nblocks));
+        for (int b = 0; b < nblocks; ++b) {
+          bool ok = true;
+          rbs[static_cast<size_t>(b)] = block_rms(c, b, ok);
+        }
+        med_r[static_cast<size_t>(c)] = median(rbs);
+        std::vector<double> dev(static_cast<size_t>(nblocks));
+        for (int b = 0; b < nblocks; ++b) {
+          dev[static_cast<size_t>(b)] = std::fabs(rbs[static_cast<size_t>(b)] - med_r[static_cast<size_t>(c)]);
+        }
+        mad_r[static_cast<size_t>(c)] = 1.4826 * median(dev);
+      }
+      const double med_ch = median(med_r);
+      std::vector<double> ch_dev(static_cast<size_t>(nchan));
+      for (int c = 0; c < nchan; ++c) ch_dev[static_cast<size_t>(c)] = std::fabs(med_r[static_cast<size_t>(c)] - med_ch);
+      const double mad_ch = 1.4826 * median(ch_dev);
+      const double floor_ch = std::max(mad_ch, 0.05 * std::max(med_ch, 1e-12));
+      const double thresh = opts.rfi_sigma;
+
+      std::vector<unsigned char> user_mask(static_cast<size_t>(nchan), 1);
+      for (int c : opts.zap_channels) {
+        if (c >= 0 && c < nchan) user_mask[static_cast<size_t>(c)] = 0;
+      }
+      std::vector<unsigned char> chan_mask(static_cast<size_t>(nchan), 1);
+      std::vector<unsigned char> block_mask(static_cast<size_t>(nchan) * nblocks, 1);
+      for (int c = 0; c < nchan; ++c) {
+        const double r = med_r[static_cast<size_t>(c)];
+        bool ok = user_mask[static_cast<size_t>(c)] && std::isfinite(r) && r > 0.0;
+        if (ok && med_ch > 0.0) {
+          if (r > med_ch + thresh * floor_ch) ok = false;  // excessive variance
+          if (r < 0.05 * med_ch) ok = false;               // dead / flat channel
+        }
+        chan_mask[static_cast<size_t>(c)] = ok ? 1 : 0;
+      }
+      for (int c = 0; c < nchan; ++c) {
+        const double rmed = med_r[static_cast<size_t>(c)];
+        const double floor_b = std::max(mad_r[static_cast<size_t>(c)], 0.1 * std::max(rmed, 1e-12));
+        for (int b = 0; b < nblocks; ++b) {
+          bool okv = true;
+          const double r = block_rms(c, b, okv);
+          const bool ok = okv && !(r > rmed + thresh * floor_b);
+          block_mask[static_cast<size_t>(c) * nblocks + b] = ok ? 1 : 0;
+        }
+      }
+      // Robust channel mean and rms from unmasked time blocks.
+      std::vector<float> means(static_cast<size_t>(nchan), 0.0f);
+      std::vector<float> rms(static_cast<size_t>(nchan), 0.0f);
+      for (int c = 0; c < nchan; ++c) {
+        if (!chan_mask[static_cast<size_t>(c)]) continue;
+        double s = 0.0, sq = 0.0;
+        long cnt_total = 0;
+        for (int b = 0; b < nblocks; ++b) {
+          if (!block_mask[static_cast<size_t>(c) * nblocks + b]) continue;
+          const int cnt = block_count(b);
+          const size_t idx = static_cast<size_t>(c) * nblocks + b;
+          s += bsum[idx];
+          sq += bsumsq[idx];
+          cnt_total += cnt;
+        }
+        if (cnt_total > 0) {
+          const double mean = s / cnt_total;
+          double var = cnt_total > 1 ? sq / cnt_total - mean * mean : 0.0;
+          if (var < 0.0) var = 0.0;
+          means[static_cast<size_t>(c)] = static_cast<float>(mean);
+          rms[static_cast<size_t>(c)] = static_cast<float>(std::sqrt(var));
+        }
+      }
+
+      last_block_mask_host = block_mask;
+      last_mask_host = chan_mask;
+      check_cuda(cudaMemcpy(d_mean.ptr, means.data(), static_cast<size_t>(nchan) * sizeof(float),
+                            cudaMemcpyHostToDevice),
+                 "upload RFI means");
+      check_cuda(cudaMemcpy(d_rms.ptr, rms.data(), static_cast<size_t>(nchan) * sizeof(float),
+                            cudaMemcpyHostToDevice),
+                 "upload RFI rms");
+      check_cuda(cudaMemcpy(d_mask.ptr, chan_mask.data(),
+                            static_cast<size_t>(nchan) * sizeof(unsigned char),
+                            cudaMemcpyHostToDevice),
+                 "upload RFI channel mask");
+      d_block_mask.ensure(block_mask.size());
+      check_cuda(cudaMemcpy(d_block_mask.ptr, block_mask.data(),
+                            block_mask.size() * sizeof(unsigned char), cudaMemcpyHostToDevice),
+                 "upload RFI block mask");
+      {
+        dim3 block(256);
+        dim3 grid(static_cast<unsigned>((nsamp_in + 255) / 256), static_cast<unsigned>(nchan));
+        normalize_masked_kernel<<<grid, block>>>(d_ch.ptr, nsamp_in, nchan, d_mean.ptr,
+                                                 d_rms.ptr, d_mask.ptr, d_block_mask.ptr,
+                                                 nblocks, block_len,
+                                                 opts.normalize ? 1 : 0);
+        check_cuda(cudaGetLastError(), "normalize_masked_kernel");
+      }
+    } else {
+      last_block_mask_host.clear();
+      // 2) channel statistics
+      channel_stats_kernel<<<nchan, 256>>>(d_ch.ptr, nsamp_in, d_mean.ptr, d_rms.ptr);
+      check_cuda(cudaGetLastError(), "channel_stats_kernel");
+
+      // 3) build channel mask: user zap list + finite/non-zero rms
       std::vector<unsigned char> user_mask(static_cast<size_t>(nchan), 1);
       for (int c : opts.zap_channels) {
         if (c >= 0 && c < nchan) user_mask[static_cast<size_t>(c)] = 0;
@@ -604,10 +837,8 @@ struct GpuProcessor::Impl {
                             static_cast<size_t>(nchan) * sizeof(unsigned char),
                             cudaMemcpyDeviceToHost),
                  "download mask");
-    }
 
-    // 4) per-channel baseline subtraction / rms normalization (masked -> 0)
-    {
+      // 4) per-channel baseline subtraction / rms normalization (masked -> 0)
       dim3 block(256);
       dim3 grid(static_cast<unsigned>((nsamp_in + 255) / 256), static_cast<unsigned>(nchan));
       normalize_kernel<<<grid, block>>>(d_ch.ptr, nsamp_in, nchan, d_mean.ptr, d_rms.ptr,
@@ -848,6 +1079,14 @@ std::vector<PeriodicCandidate> GpuProcessor::search_segment(
                         shifts_pad.size() * sizeof(float), cudaMemcpyHostToDevice),
              "upload padded shifts");
 
+  if (!sopts.zap_freqs_hz.empty()) {
+    im.d_zap_freqs.ensure(sopts.zap_freqs_hz.size());
+    check_cuda(cudaMemcpy(im.d_zap_freqs.ptr, sopts.zap_freqs_hz.data(),
+                          sopts.zap_freqs_hz.size() * sizeof(double),
+                          cudaMemcpyHostToDevice),
+               "upload zap frequencies");
+  }
+
   // Create cuFFT plan for the fixed batch size.
   if (im.fft_plan == 0 || im.fft_plan_len != fft_size || im.fft_plan_batch != batch) {
     if (im.fft_plan) cufftDestroy(im.fft_plan);
@@ -924,6 +1163,13 @@ std::vector<PeriodicCandidate> GpuProcessor::search_segment(
       normalize_spectrum_kernel<<<bin_blocks, 256>>>(im.d_power.ptr, im.d_blkmeans.ptr,
                                                      im.d_pn.ptr, nfreq, nblocks, block_len,
                                                      batch);
+      if (!sopts.zap_freqs_hz.empty()) {
+        dim3 zgrid(static_cast<unsigned>((nfreq + 255) / 256), static_cast<unsigned>(batch));
+        zap_freqs_kernel<<<zgrid, 256>>>(im.d_pn.ptr, nfreq, batch, df,
+                                         im.d_zap_freqs.ptr,
+                                         static_cast<int>(sopts.zap_freqs_hz.size()), 2);
+        check_cuda(cudaGetLastError(), "zap_freqs_kernel");
+      }
       {
         const int nk = kmax - kmin + 1;
         dim3 grid(static_cast<unsigned>((nk + 255) / 256), static_cast<unsigned>(batch));
@@ -1062,6 +1308,10 @@ std::vector<double> GpuProcessor::fold_grid_redchi(const std::vector<double>& pe
 
 std::vector<unsigned char> GpuProcessor::last_channel_mask() const {
   return impl_->last_mask_host;
+}
+
+std::vector<unsigned char> GpuProcessor::last_block_mask() const {
+  return impl_->last_block_mask_host;
 }
 
 const std::vector<float>& GpuProcessor::dumped_timeseries() const {

@@ -70,7 +70,8 @@ a known pulsar) and can dump the dedispersed time series.
 # Write dedispersed float32 time series for one DM
 ./build/voidprep <file> --dm 30 --dump-dm 30 --dump-tim out.tim
 
-# Options: --zap 0,5,10:20  --no-normalize  --zero-dm  --segment N  --profile-out p.csv
+# Options: --zap 0,5,10:20  --no-normalize  --zero-dm  --rfi-clean  --rfi-sigma S
+#          --segment N  --profile-out p.csv
 ```
 
 ## Tools
@@ -88,6 +89,7 @@ extraction per DM per segment, and merging of peaks across segments.
 # Binary (Doppler) acceleration search:
 ./build/voidsearch <file> --dm-range 0:200:0.5 --fmax 2000 --acc-max 100
 # Options: --fft-size N (power of 2), --zap, --no-normalize, --zero-dm,
+#          --rfi-clean, --rfi-sigma S, --zap-freq f1,f2 --zaplist file
 #          --min-segments, --acc-max <m/s^2>, --acc-step <m/s^2>
 ```
 
@@ -96,9 +98,11 @@ With `--acc-max`, each DM trial is searched over a symmetric grid of
 line-of-sight accelerations using time-domain Doppler resampling before the
 FFT (trial spacing chosen so the phase drift at `--fmax` stays below ~1/4 turn
 per segment; override with `--acc-step`).
-Note: dispersion-acceleration (binary) search and harmonic-relation dedup are not
-implemented yet; undispersed periodic RFI (visible at all DM trials) can be
-suppressed with `--zero-dm` or channel zapping.
+Automatic RFI cleaning (`--rfi-clean`): per-segment block statistics detect
+high-variance / dead channels and anomalous ~0.5 s time blocks (MAD threshold
+`--rfi-sigma`), zero them, and normalize using the remaining data. Birdie /
+known RFI lines can be suppressed in all power spectra with `--zap-freq` or a
+`--zaplist` file (one frequency in Hz per line, `#` comments allowed).
 
 ### voidcand — candidate diagnostics + plot
 
@@ -132,4 +136,5 @@ PRESTO-compatible fold statistics (`data_avg/std`, `profile_avg/std`,
 3. GPU FFT periodic search + harmonic summing + peak finder (done): `voidsearch`
    (with optional Doppler acceleration search)
 4. Candidate folding / diagnostics / plotting (done): `voidcand` + `scripts/plot_candidate.py`
-5. Acceleration search, better RFI cleaning, harmonic dedup, PRESTO `.cand` output
+5. Acceleration search (done), auto RFI mask + zaplist (done);
+   remaining: harmonic dedup, PRESTO `.cand`/`.bestprof` output, single-pulse search

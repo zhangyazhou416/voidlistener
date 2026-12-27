@@ -34,7 +34,9 @@ void print_usage(const char* prog) {
       << "    --segment <N>           samples per GPU segment (default 1048576)\n"
       << "    --zap <list>            channels to zap, e.g. 0,5,10:20\n"
       << "    --no-normalize          disable per-channel mean/rms normalization\n"
-      << "    --zero-dm               enable zero-DM subtraction\n";
+      << "    --zero-dm               enable zero-DM subtraction\n"
+      << "    --rfi-clean             enable automatic RFI channel/time-block masking\n"
+      << "    --rfi-sigma <S>         RFI outlier threshold in MAD (default 5.0)\n";
 }
 
 std::vector<int> parse_int_list(const std::string& spec) {
@@ -203,6 +205,8 @@ int main(int argc, char** argv) {
   std::vector<int> zap_list;
   bool normalize = true;
   bool zero_dm = false;
+  bool rfi_clean = false;
+  double rfi_sigma = 5.0;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -239,6 +243,10 @@ int main(int argc, char** argv) {
       normalize = false;
     } else if (arg == "--zero-dm") {
       zero_dm = true;
+    } else if (arg == "--rfi-clean") {
+      rfi_clean = true;
+    } else if (arg == "--rfi-sigma") {
+      rfi_sigma = std::atof(need("--rfi-sigma").c_str());
     } else if (!arg.empty() && arg[0] != '-') {
       path = arg;
     } else {
@@ -309,6 +317,8 @@ int main(int argc, char** argv) {
     opts.zap_channels = zap_list;
     opts.normalize = normalize;
     opts.zero_dm = zero_dm;
+    opts.rfi_clean = rfi_clean;
+    opts.rfi_sigma = rfi_sigma;
 
     std::cout << "File        : " << path << "\n";
     std::cout << "Candidate   : DM = " << cand_dm << ", period = " << std::setprecision(9)

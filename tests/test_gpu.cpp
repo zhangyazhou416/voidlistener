@@ -259,6 +259,47 @@ int main() {
     }
   }
 
+  // Automatic RFI masking: one high-variance channel + a short broadband
+  // burst should both be masked while the pulse train is still detected.
+  {
+    std::vector<float> rfi_data = data;
+    std::mt19937_64 rng4(999);
+    std::normal_distribution<float> noise4(0.0f, 50.0f);
+    for (size_t s = 0; s < nsamples; ++s) {
+      rfi_data[s * nchan + 3] = noise4(rng4);
+    }
+    const size_t burst_start = nsamples / 2;
+    for (size_t s = burst_start; s < burst_start + 150; ++s) {
+      for (int c = 5; c <= 10; ++c) rfi_data[s * nchan + c] += 500.0f;
+    }
+    vl::GpuProcessor rp(nchan, freqs, tsamp);
+    rp.set_dm_trials({dm_true});
+    rp.set_fold(period, bins);
+    vl::PreprocessOptions ro;
+    ro.zap_channels = {0};
+    ro.rfi_clean = true;
+    ro.rfi_sigma = 5.0;
+    const size_t produced_rfi = rp.process_segment(rfi_data.data(), nsamples, 0, ro);
+    CHECK(produced_rfi > 0);
+    const auto rmask = rp.last_channel_mask();
+    CHECK(rmask[0] == 0);  // user zap
+    CHECK(rmask[3] == 0);  // auto channel zap (high variance)
+    CHECK(rmask[2] == 1);
+    const auto bmask = rp.last_block_mask();
+    CHECK(!bmask.empty());
+    size_t n_masked_blocks = 0;
+    for (auto v : bmask)
+      if (!v) ++n_masked_blocks;
+    CHECK(n_masked_blocks > 0);  // burst blocks masked
+    const auto rprof = rp.profiles();
+    if (rprof.size() == static_cast<size_t>(bins)) {
+      const FoldStat st = profile_snr(rprof, 0, bins);
+      std::cout << "RFI-cleaned fold: snr=" << st.snr << " masked blocks=" << n_masked_blocks
+                << "/" << bmask.size() << "\n";
+      CHECK(st.snr > 5.0);
+    }
+  }
+
   // Acceleration (Doppler) search: sinusoid at ~1000 Hz accelerated at
   // 8000 m/s^2, dispersed at DM = 10.
   {

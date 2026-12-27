@@ -39,7 +39,11 @@ void print_usage(const char* prog) {
       << "  Preprocessing:\n"
       << "    --zap <list>                    channels to zap, e.g. 0,5,10:20\n"
       << "    --no-normalize                  disable per-channel mean/rms normalization\n"
-      << "    --zero-dm                       enable zero-DM subtraction\n";
+      << "    --zero-dm                       enable zero-DM subtraction\n"
+      << "    --rfi-clean                     enable automatic RFI channel/time-block masking\n"
+      << "    --rfi-sigma <S>                 RFI outlier threshold in MAD (default 5.0)\n"
+      << "    --zap-freq <f1,f2,...>          birdie/RFI frequencies to suppress (Hz)\n"
+      << "    --zaplist <file>                file with one birdie frequency per line (Hz)\n";
 }
 
 std::vector<int> parse_int_list(const std::string& spec) {
@@ -127,6 +131,9 @@ int main(int argc, char** argv) {
   std::vector<int> zap_list;
   bool normalize = true;
   bool zero_dm = false;
+  bool rfi_clean = false;
+  double rfi_sigma = 5.0;
+  std::vector<double> zap_freqs;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -176,6 +183,35 @@ int main(int argc, char** argv) {
       normalize = false;
     } else if (arg == "--zero-dm") {
       zero_dm = true;
+    } else if (arg == "--rfi-clean") {
+      rfi_clean = true;
+    } else if (arg == "--rfi-sigma") {
+      rfi_sigma = std::atof(need("--rfi-sigma").c_str());
+    } else if (arg == "--zap-freq") {
+      const std::string spec = need("--zap-freq");
+      size_t pos = 0;
+      while (pos <= spec.size()) {
+        size_t comma = spec.find(',', pos);
+        if (comma == std::string::npos) comma = spec.size();
+        const std::string item = spec.substr(pos, comma - pos);
+        if (!item.empty()) zap_freqs.push_back(std::atof(item.c_str()));
+        pos = comma + 1;
+      }
+    } else if (arg == "--zaplist") {
+      const std::string fname = need("--zaplist");
+      std::ifstream zf(fname);
+      if (!zf) {
+        std::cerr << "Error: cannot open zaplist " << fname << "\n";
+        return 1;
+      }
+      std::string line;
+      while (std::getline(zf, line)) {
+        const size_t hash = line.find('#');
+        if (hash != std::string::npos) line = line.substr(0, hash);
+        const size_t first = line.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) continue;
+        zap_freqs.push_back(std::atof(line.c_str() + first));
+      }
     } else if (!arg.empty() && arg[0] != '-') {
       path = arg;
     } else {
@@ -240,12 +276,15 @@ int main(int argc, char** argv) {
     sopts.top_k = top_k;
     sopts.acc_max_mps2 = acc_max;
     sopts.acc_step_mps2 = acc_step;
+    sopts.zap_freqs_hz = zap_freqs;
 
     vl::PreprocessOptions opts = [&] {
       vl::PreprocessOptions o;
       o.zap_channels = zap_list;
       o.normalize = normalize;
       o.zero_dm = zero_dm;
+      o.rfi_clean = rfi_clean;
+      o.rfi_sigma = rfi_sigma;
       return o;
     }();
 
@@ -261,6 +300,9 @@ int main(int argc, char** argv) {
     std::cout << "Search      : f = " << fmin << " .. " << (fmax > 0 ? fmax : nyq)
               << " Hz, harmonics = " << harmonics << ", min S/N = " << min_snr
               << ", top-k = " << top_k << "\n";
+    if (!zap_freqs.empty()) {
+      std::cout << "Zap freqs   : " << zap_freqs.size() << " birdie line(s)\n";
+    }
     if (acc_max > 0.0) {
       const double Tseg = static_cast<double>(fft_size) * h.tsamp;
       const double f_hi = fmax > 0.0 ? fmax : nyq;
@@ -300,6 +342,19 @@ int main(int argc, char** argv) {
               << global * h.tsamp << " s) in " << seg_index << " segment(s), " << elapsed
               << " s wall (" << (global * h.tsamp / std::max(elapsed, 1e-9))
               << " s data/s)\n";
+    if (rfi_clean) {
+      const auto mask = proc.last_channel_mask();
+      size_t zapped = 0;
+      for (auto v : mask)
+        if (!v) ++zapped;
+      const auto bm = proc.last_block_mask();
+      size_t masked = 0;
+      for (auto v : bm)
+        if (!v) ++masked;
+      std::cout << "RFI mask    : " << zapped << " / " << mask.size()
+                << " channels zapped, " << (bm.empty() ? 0.0 : 100.0 * masked / bm.size())
+                << "% time blocks masked (last segment)\n";
+    }
     std::cout << "Candidates  : " << all_cands.size() << " raw peaks above S/N " << min_snr
               << "\n";
 
