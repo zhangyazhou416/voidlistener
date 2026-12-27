@@ -1,0 +1,5 @@
+build/
+.clice
+*.o
+*.so
+*.a

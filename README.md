@@ -1,0 +1,82 @@
+# voidlistener
+
+C++/CUDA pulsar search software.
+
+Current scope (stage 1): format readers for
+
+- SIGPROC filterbank (`.fil`) — nbits 1/2/4/8/16/32 (32 = float32);
+  multi-polarization data via `nifs` handled as in dspsr
+  (`nifs=1` Intensity, `2` PPQQ, `4` Coherence; samples are `[pol][chan]`,
+  sub-byte bits LSB-first; total intensity = pol0 + pol1 for PPQQ/Coherence,
+  matching psrchive `Integration::pscrunch`)
+- PSRFITS search mode (`.fits` / `.sf`) — primary HDU + `SUBINT` binary table,
+  nbits 1/2/4/8/16/32/64, `DAT_SCL` / `DAT_OFFS` / `DAT_WTS` / `ZERO_OFF`
+  applied, polarizations averaged to total intensity
+
+Both readers expose the same streaming interface (`vl::RawDataSource`) that
+emits row-major `float32` samples of shape `(nsamples x nchan)`.
+
+## Layout
+
+```
+include/voidlistener/io/
+  raw_header.hpp      format-independent metadata
+  data_source.hpp     streaming reader interface + format-sniffing factory
+  sigproc_reader.hpp  SIGPROC filterbank reader
+  fits_reader.hpp     PSRFITS search-mode reader
+src/io/               implementations
+apps/voidheader.cpp    inspect a file (header + optional bandpass stats)
+tests/test_io.cpp     synthetic round-trip tests + peasoup tutorial.fil fixture
+```
+
+## Build
+
+Dependencies: CMake >= 3.20, C++17 compiler, cfitsio (found via `CFITSIO_DIR` or
+default locations; on this machine `~/Pulsar/cfitsio`). CUDA is detected
+automatically if `nvcc` is present (no GPU kernels yet in stage 1).
+
+```bash
+cmake -S . -B build
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+## Usage
+
+```bash
+./build/voidheader <file.fil | file.fits> [--stats] [--max-samples N]
+```
+
+## Tools
+
+### voidheader — inspect a file (PRESTO `readfile`-style output)
+
+```bash
+./build/voidheader <file.fil | file.fits> [--stats] [--max-samples N]
+```
+
+### voidprep — GPU preprocessing + dedispersion diagnostic
+
+Streams a file in segments through the GPU: per-channel rms normalization,
+channel mask (user `--zap` + zero-variance auto-zap), optional zero-DM removal,
+DM trial generation, linear-interpolated incoherent dedispersion, and folded
+profile accumulation. Prints S/N vs DM for a test period (useful for validating
+a known pulsar) and can dump the dedispersed time series.
+
+```bash
+# Fold at a known period over a DM range and report the best DM
+./build/voidprep <file> --dm-range 0:60:1 --fold-period 0.25 --bins 512 --top 10
+
+# Write dedispersed float32 time series for one DM
+./build/voidprep <file> --dm 30 --dump-dm 30 --dump-tim out.tim
+
+# Options: --zap 0,5,10:20  --no-normalize  --zero-dm  --segment N  --profile-out p.csv
+```
+
+## Roadmap
+
+1. Readers (done): `.fil` + PSRFITS search mode; PRESTO-style header dump
+2. GPU preprocessing + dedispersion (done): `voidprep`
+3. FFT periodic search (cuFFT) + harmonic folding + peak finder + candidates
+4. Candidate clustering / filtering / output (PRESTO `.cand`-compatible)
+5. Candidate plot data export (profile / subints / DM curve) + plotting script
