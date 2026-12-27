@@ -180,7 +180,7 @@ def fmt_val(v, sig=4):
     return f"{x:.{sig}g}"
 
 
-def plot_info_panel(ax, hdr, cand, stats, nsamp):
+def plot_info_panel(ax, hdr, cand, stats, nsamp, bary=None):
     ax.axis("off")
     source = hdr.get("source_name") or os.path.basename(hdr.get("filename", "candidate"))
     tel = hdr.get("telescope") or "N/A"
@@ -200,10 +200,15 @@ def plot_info_panel(ax, hdr, cand, stats, nsamp):
     items = [(f"Candidate:  {src_lines[0]}", None)]
     for extra in src_lines[1:]:
         items.append((f"{' ' * 12}{extra}", None))
+    bary = bary or {}
+    if bary.get("enabled"):
+        epoch_bary_str = f"Epoch_bary = {float(bary.get('epoch_bary_mjd', 0.0)):.11f}"
+    else:
+        epoch_bary_str = "Epoch_bary = N/A"
     items += [
         (f"Telescope:  {tel}", None),
         (f"Epoch_topo = {mjd:.11f}", None),
-        ("Epoch_bary = N/A", None),
+        (epoch_bary_str, None),
         ("T_sample", f"=  {fmt_val(tsamp, 5)}"),
         ("Data Folded", f"=  {fmt_val(nsamp, 4)}"),
         ("Data Avg", f"=  {fmt_val(stats.get('data_avg', 0.0))}"),
@@ -224,7 +229,7 @@ def plot_info_panel(ax, hdr, cand, stats, nsamp):
                     transform=ax.transAxes, va="center", ha="left", zorder=2)
 
 
-def plot_search_panel(ax, hdr, cand, stats):
+def plot_search_panel(ax, hdr, cand, stats, bary=None):
     ax.axis("off")
     ax.set_title("Search Information", fontsize=9.5, pad=6, color=C_SEARCH)
     ax.add_patch(FancyBboxPatch(
@@ -246,6 +251,11 @@ def plot_search_panel(ax, hdr, cand, stats):
 
     dm = float(cand.get("dm", 0.0))
     period_ms = float(cand.get("period_s", 0.0)) * 1000.0
+    bary = bary or {}
+    if bary.get("enabled"):
+        p_bary_str = f"P_bary (ms) = {float(bary.get('p_bary_s', 0.0)) * 1000.0:.6f}"
+    else:
+        p_bary_str = "P_bary (ms) = N/A"
 
     ys = [0.90 - 0.08 * i for i in range(11)]
     rows = [
@@ -253,7 +263,7 @@ def plot_search_panel(ax, hdr, cand, stats):
         (ys[1], "        Best Fit Parameters", None),
         (ys[2], chi_line, None),
         (ys[3], f"Dispersion Measure (DM; pc/cm³) = {dm:.3f}", None),
-        (ys[4], f"P_topo (ms) = {period_ms:.6f}", "P_bary (ms) = N/A"),
+        (ys[4], f"P_topo (ms) = {period_ms:.6f}", p_bary_str),
         (ys[5], "P'_topo (s/s) = N/A", "P'_bary (s/s) = N/A"),
         (ys[6], "P''_topo (s/s²) = N/A", "P''_bary (s/s²) = N/A"),
         (ys[7], "        Binary Parameters", None),
@@ -299,6 +309,7 @@ def main(argv=None):
     hdr = data["header"]
     cand = data["candidate"]
     stats = data.get("stats", {})
+    bary = data.get("barycentric", {})
 
     out_png = args.out_png
     if out_png is None:
@@ -364,11 +375,11 @@ def main(argv=None):
 
     # ------------------------------------------------------------ top-middle info
     ax_info = fig.add_axes([0.295, 0.70, 0.225, 0.225])
-    plot_info_panel(ax_info, hdr, cand, stats, nsamp)
+    plot_info_panel(ax_info, hdr, cand, stats, nsamp, bary)
 
     # ------------------------------------------------------------ top-right search info
     ax_search = fig.add_axes([0.55, 0.675, 0.39, 0.265])
-    plot_search_panel(ax_search, hdr, cand, stats)
+    plot_search_panel(ax_search, hdr, cand, stats, bary)
 
     # ------------------------------------------------------------ middle-left: Profiles vs Time
     ax_time = fig.add_axes([0.065, 0.09, 0.195, 0.56])

@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "voidlistener/core/barycentric.hpp"
 #include "voidlistener/core/gpu_processor.hpp"
 #include "voidlistener/io/data_source.hpp"
 
@@ -36,7 +37,11 @@ void print_usage(const char* prog) {
       << "    --no-normalize          disable per-channel mean/rms normalization\n"
       << "    --zero-dm               enable zero-DM subtraction\n"
       << "    --rfi-clean             enable automatic RFI channel/time-block masking\n"
-      << "    --rfi-sigma <S>         RFI outlier threshold in MAD (default 5.0)\n";
+      << "    --rfi-sigma <S>         RFI outlier threshold in MAD (default 5.0)\n"
+      << "  Barycentric folding (approximate Roemer delay):\n"
+      << "    --bary                  fold using barycentric arrival times\n"
+      << "    --ra <deg> --dec <deg>  source coordinates (default: file header)\n"
+      << "    --site-lat <deg> --site-lon <deg> [--site-height <m>]  site override\n";
 }
 
 std::vector<int> parse_int_list(const std::string& spec) {
@@ -248,6 +253,11 @@ int main(int argc, char** argv) {
   bool zero_dm = false;
   bool rfi_clean = false;
   double rfi_sigma = 5.0;
+  bool use_bary = false;
+  bool have_ra = false, have_dec = false;
+  double ra_cli = 0.0, dec_cli = 0.0;
+  bool have_site = false;
+  double site_lat = 0.0, site_lon = 0.0, site_height = 0.0;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -288,6 +298,22 @@ int main(int argc, char** argv) {
       rfi_clean = true;
     } else if (arg == "--rfi-sigma") {
       rfi_sigma = std::atof(need("--rfi-sigma").c_str());
+    } else if (arg == "--bary") {
+      use_bary = true;
+    } else if (arg == "--ra") {
+      ra_cli = std::atof(need("--ra").c_str());
+      have_ra = true;
+    } else if (arg == "--dec") {
+      dec_cli = std::atof(need("--dec").c_str());
+      have_dec = true;
+    } else if (arg == "--site-lat") {
+      site_lat = std::atof(need("--site-lat").c_str());
+      have_site = true;
+    } else if (arg == "--site-lon") {
+      site_lon = std::atof(need("--site-lon").c_str());
+      have_site = true;
+    } else if (arg == "--site-height") {
+      site_height = std::atof(need("--site-height").c_str());
     } else if (!arg.empty() && arg[0] != '-') {
       path = arg;
     } else {
@@ -361,12 +387,40 @@ int main(int argc, char** argv) {
     opts.rfi_clean = rfi_clean;
     opts.rfi_sigma = rfi_sigma;
 
+    // Barycentric correction setup (source coordinates + observatory site).
+    bool bary_active = false;
+    double bary_ra = 0.0, bary_dec = 0.0;
+    vl::ObservatorySite bary_site;
+    std::string bary_site_name = "geocenter";
+    double delay_start = 0.0, delay_end = 0.0, p_bary = period, epoch_bary = 0.0;
+    if (use_bary) {
+      bary_ra = have_ra ? ra_cli : h.ra_deg;
+      bary_dec = have_dec ? dec_cli : h.dec_deg;
+      const bool have_coords = (have_ra && have_dec) || (h.ra_deg != 0.0 || h.dec_deg != 0.0);
+      if (!have_coords) {
+        std::cerr << "Warning: --bary requested but no source coordinates (header or --ra/--dec);"
+                  << " continuing without barycentric correction\n";
+      } else {
+        bary_active = true;
+        bary_site = vl::lookup_site(h.telescope);
+        if (have_site) {
+          bary_site.lat_deg = site_lat;
+          bary_site.lon_deg = site_lon;
+          bary_site.height_m = site_height;
+          bary_site.valid = true;
+          bary_site_name = "user";
+        } else if (bary_site.valid) {
+          bary_site_name = h.telescope;
+        }
+      }
+    }
+
     std::cout << "File        : " << path << "\n";
     std::cout << "Candidate   : DM = " << cand_dm << ", period = " << std::setprecision(9)
               << period << " s, freq = " << (1.0 / period) << " Hz\n";
     std::cout << "Folding     : " << bins << " bins, " << subints << " subints, DM grid "
               << dm_scan.size() << " points\n";
-    std::cout << std::flush;
+
 
     std::vector<float> buf(cap * static_cast<size_t>(nchan));
     size_t fill = reader->read(buf.data(), cap);
@@ -395,15 +449,45 @@ int main(int argc, char** argv) {
     const size_t nsamp = ts.size();
     const int nsub = static_cast<int>(std::min<size_t>(static_cast<size_t>(subints),
                                                        std::max<size_t>(1, nsamp / 10)));
+    if (bary_active) {
+      const double dur_s = static_cast<double>(nsamp) * h.tsamp;
+      delay_start = vl::barycentric_delay_seconds(h.tstart_mjd, bary_ra, bary_dec, bary_site);
+      delay_end = vl::barycentric_delay_seconds(h.tstart_mjd + dur_s / 86400.0, bary_ra,
+                                                bary_dec, bary_site);
+      const double factor = 1.0 + (delay_end - delay_start) / std::max(dur_s, 1e-9);
+      p_bary = period * factor;
+      epoch_bary = h.tstart_mjd + delay_start / 86400.0;
+    }
     std::vector<double> profile(static_cast<size_t>(bins), 0.0);
     std::vector<double> sub_data(static_cast<size_t>(nsub) * bins, 0.0);
     std::vector<size_t> sub_counts(static_cast<size_t>(nsub), 0);
     std::vector<double> sub_dsum(static_cast<size_t>(nsub), 0.0);
     std::vector<double> sub_dsumsq(static_cast<size_t>(nsub), 0.0);
     double dsum = 0.0, dsumsq = 0.0;
-    const double inv_period = 1.0 / period;
+    const double fold_period = bary_active ? p_bary : period;
+    const double inv_period = 1.0 / fold_period;
+    std::vector<double> delay_grid;
+    size_t delay_step = 1;
+    if (bary_active) {
+      delay_step = std::max<size_t>(1, nsamp / 4096);
+      const size_t ngrid = nsamp / delay_step + 2;
+      delay_grid.resize(ngrid);
+      for (size_t g = 0; g < ngrid; ++g) {
+        const double tt = static_cast<double>(g * delay_step) * h.tsamp;
+        delay_grid[g] = vl::barycentric_delay_seconds(h.tstart_mjd + tt / 86400.0, bary_ra,
+                                                      bary_dec, bary_site);
+      }
+    }
     for (size_t i = 0; i < nsamp; ++i) {
-      double ph = std::fmod(static_cast<double>(i) * h.tsamp, period) * inv_period;
+      double t_topo = static_cast<double>(i) * h.tsamp;
+      if (bary_active) {
+        const size_t g = i / delay_step;
+        const double frac = static_cast<double>(i - g * delay_step) /
+                            static_cast<double>(delay_step);
+        const size_t g1 = std::min(g + 1, delay_grid.size() - 1);
+        t_topo += delay_grid[g] * (1.0 - frac) + delay_grid[g1] * frac;
+      }
+      double ph = std::fmod(t_topo, fold_period) * inv_period;
       if (ph < 0.0) ph += 1.0;
       int bin = static_cast<int>(ph * bins);
       if (bin < 0) bin = 0;
@@ -506,6 +590,11 @@ int main(int argc, char** argv) {
     std::cout << "Processed   : " << nsamp << " samples (" << std::setprecision(6)
               << nsamp * h.tsamp << " s) in " << seg_count << " segment(s), " << elapsed
               << " s wall\n";
+    if (bary_active) {
+      std::cout << "Barycentric : RA = " << std::setprecision(5) << bary_ra
+                << " deg, Dec = " << bary_dec << " deg, site = " << bary_site_name
+                << ", P_bary = " << std::setprecision(9) << p_bary * 1000.0 << " ms\n";
+    }
     std::cout << "Folded S/N  : " << std::setprecision(4) << pst.snr << " (peak bin "
               << pst.peak_bin << ", width " << pst.width_bins << " bins)\n";
     std::cout << "DM curve    : " << dm_scan.size() << " points, S/N range "
@@ -532,6 +621,17 @@ int main(int argc, char** argv) {
     jf << "    \"fch_top\": " << h.fch_top << ",\n";
     jf << "    \"fch_bottom\": " << h.fch_bottom << ",\n";
     jf << "    \"duration_s\": " << nsamp * h.tsamp << "\n";
+    jf << "  },\n";
+    jf << "  \"barycentric\": {\n";
+    jf << "    \"enabled\": " << (bary_active ? "true" : "false") << ",\n";
+    jf << "    \"ra_deg\": " << (bary_active ? bary_ra : h.ra_deg) << ",\n";
+    jf << "    \"dec_deg\": " << (bary_active ? bary_dec : h.dec_deg) << ",\n";
+    jf << "    \"site\": \"" << json_escape(bary_active ? bary_site_name : "none") << "\",\n";
+    jf << "    \"delay_start_s\": " << delay_start << ",\n";
+    jf << "    \"delay_end_s\": " << delay_end << ",\n";
+    jf << "    \"epoch_bary_mjd\": " << epoch_bary << ",\n";
+    jf << "    \"p_topo_s\": " << period << ",\n";
+    jf << "    \"p_bary_s\": " << p_bary << "\n";
     jf << "  },\n";
     jf << "  \"candidate\": {\n";
     jf << "    \"dm\": " << cand_dm << ",\n";
@@ -691,7 +791,11 @@ int main(int argc, char** argv) {
          << "\n";
       bp << "# Telescope        =  " << h.telescope << "\n";
       bp << "# Epoch_topo       =  " << std::setprecision(12) << h.tstart_mjd << "\n";
-      bp << "# Epoch_bary       =  N/A\n";
+      if (bary_active) {
+        bp << "# Epoch_bary (MJD) =  " << std::setprecision(12) << epoch_bary << "\n";
+      } else {
+        bp << "# Epoch_bary       =  N/A\n";
+      }
       bp << "# T_sample         =  " << std::setprecision(6) << h.tsamp << "\n";
       bp << "# Data Folded      =  " << std::fixed << std::setprecision(0) << nsamp << "\n";
       bp << std::setprecision(15) << std::defaultfloat;
@@ -709,7 +813,12 @@ int main(int argc, char** argv) {
       bp << "# P_topo (ms)      =  " << period * 1000.0 << " +/- 0\n";
       bp << "# P'_topo (s/s)    =  N/A\n";
       bp << "# P''_topo (s/s^2) =  N/A\n";
-      bp << "# P_bary (ms)      =  N/A\n";
+      if (bary_active) {
+        bp << "# P_bary (ms)      =  " << std::setprecision(15) << p_bary * 1000.0
+           << " +/- 0\n";
+      } else {
+        bp << "# P_bary (ms)      =  N/A\n";
+      }
       bp << "# P'_bary (s/s)    =  N/A\n";
       bp << "# P''_bary (s/s^2) =  N/A\n";
       bp << "# P_orb (s)        =  N/A\n";

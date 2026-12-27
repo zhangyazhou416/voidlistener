@@ -132,6 +132,13 @@ python3 scripts/plot_candidate.py cand_prefix.json cand_prefix.png
 `voidcand` also writes a PRESTO `prepfold`-compatible `.bestprof` file
 (`<prefix>.bestprof`, same comment header fields and profile table).
 
+Barycentric folding (`--bary`): uses a low-precision Roemer delay model
+(Earth elliptical orbit + observatory diurnal term, built-in site table or
+`--site-lat/--site-lon/--site-height`, source coordinates from header or
+`--ra/--dec`) to fold in barycentric time; reports `Epoch_bary`, `P_bary`
+(JSON `barycentric` block, `.bestprof`, and the candidate plot). Not a
+replacement for TEMPO2 timing (no Einstein/Shapiro delay or JPL ephemeris).
+
 The plot follows PRESTO's classic `prepfold` candidate layout: "2 Pulses of
 Best Profile" with average line and 1-sigma error bar, Candidate/Telescope/
 Epoch and folding statistics text, "Search Information" (RA/DEC, DOF_eff,
@@ -180,4 +187,5 @@ trial histogram.
    cross-DM candidate clustering + psrcat known-pulsar matching (done);
    single-pulse search (done): `voidsp`; single-pulse diagnostic plot
    (done): `scripts/plot_spd.py`;
-   remaining: barycentric correction
+   approximate barycentric folding (done); remaining: TEMPO2-accurate
+   barycentering, more RFI/plot refinements

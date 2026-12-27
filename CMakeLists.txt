@@ -64,6 +64,7 @@ add_library(voidlistener_core STATIC
   src/io/data_source.cpp
   src/io/sigproc_reader.cpp
   src/io/fits_reader.cpp
+  src/core/barycentric.cpp
 )
 target_include_directories(voidlistener_core
   PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -135,6 +136,14 @@ if(BUILD_TESTING)
   add_executable(test_io tests/test_io.cpp)
   target_link_libraries(test_io PRIVATE voidlistener_core ${CFITSIO_LIBRARY})
   target_include_directories(test_io PRIVATE ${CFITSIO_INCLUDE_DIR})
+
+  add_executable(test_barycentric tests/test_barycentric.cpp)
+  target_link_libraries(test_barycentric PRIVATE voidlistener_core)
+  set_target_properties(test_barycentric PROPERTIES
+    BUILD_RPATH "${CFITSIO_LIB_DIR}"
+    INSTALL_RPATH "${CFITSIO_LIB_DIR}"
+  )
+  add_test(NAME test_barycentric COMMAND test_barycentric)
 
   set(TUTORIAL_FIL_DEFAULT
       "$ENV{HOME}/Desktop/pulsar_code/search/peasoup/examples/sample_data/tutorial.fil")
